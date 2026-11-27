@@ -28,6 +28,7 @@ from multiprocessing import Pool
 
 import numpy as np
 import osmium
+import osmium.filter
 import shapely
 import shapely.prepared
 import calendar
@@ -77,26 +78,38 @@ class RoadHandler(osmium.SimpleHandler):
         hw = w.tags.get("highway")
         if hw not in self.classes or w.tags.get("area") == "yes":
             return
-        try:
-            coords = [(n.lon, n.lat) for n in w.nodes]
-        except osmium.InvalidLocationError:
-            coords = [(n.lon, n.lat) for n in w.nodes if n.location.valid()]
-        if len(coords) < 2:
+        # nodes missing from the extract (outside its outline): split the way there, so no
+        # segment jumps over the gap
+        runs, cur = [], []
+        for n in w.nodes:
+            if n.location.valid():
+                cur.append((n.lon, n.lat))
+            else:
+                if len(cur) >= 2:
+                    runs.append(cur)
+                cur = []
+        if len(cur) >= 2:
+            runs.append(cur)
+        if not runs:
             return
         name = w.tags.get("name") or ""
         ref = w.tags.get("ref") or ""
         label = name + (NAME_REF_SEP + ref if ref else "")
         ow = w.tags.get("oneway")
+        rev = False
         if ow in ("yes", "1", "true"):
             oneway = 1
         elif ow in ("-1", "reverse"):
             oneway = 1
-            coords.reverse()
+            rev = True
         elif ow == "no":
             oneway = 0
         else:
             oneway = 1 if (hw == "motorway" or w.tags.get("junction") == "roundabout") else 0
-        self.ways.append((CLASS_ID[hw], label, oneway, coords))
+        for coords in runs:
+            if rev:
+                coords.reverse()
+            self.ways.append((CLASS_ID[hw], label, oneway, coords))
 
 
 def read_timestamp(path):
@@ -220,6 +233,113 @@ def clip_region(chains, region):
     return out
 
 
+def read_partition(paths, own_path):
+    """--partition: the outlines of all regions that are encoded as neighbours (.poly files or
+    folders of them), own outline included. Returns ([(name, lon/lat geometry)] in the fixed
+    order, index of the own region)."""
+    files = []
+    for p in paths:
+        if os.path.isdir(p):
+            files += [os.path.join(p, f) for f in os.listdir(p) if f.endswith(".poly")]
+        else:
+            files.append(p)
+    own = os.path.realpath(own_path)
+    files = {os.path.realpath(f) for f in files} | {own}
+    # the order decides who owns an overlap: alphabetical by file name, the same in every run
+    order = sorted(files, key=lambda f: (os.path.basename(f), f))
+    return [(os.path.basename(f), read_poly(f)) for f in order], order.index(own)
+
+
+class Partition:
+    """Every point belongs to the first region (in the fixed order) whose outline contains
+    it. Geofabrik's outlines of neighbouring regions overlap; with this rule each file keeps
+    only its own share, and all files decide the same way."""
+
+    def __init__(self, polys_ll, own_k, to_merc):
+        own = polys_ll[own_k][1]
+        # the regions that touch this one, in the fixed order (own one included)
+        near = [(k, g) for k, (_, g) in enumerate(polys_ll) if k == own_k or g.intersects(own)]
+        self.own_pos = [k for k, _ in near].index(own_k)
+        self.ll = [g for _, g in near]
+        self.merc = [to_merc(g) for g in self.ll]
+        for g in self.ll + self.merc:
+            shapely.prepare(g)
+        self.n_earlier = self.own_pos
+
+    def mine_ll(self, lon, lat):
+        """a point (house number, place): owned by the first region containing it"""
+        return bool(self.mine_many(np.array([lon]), np.array([lat]))[0])
+
+    def mine_many(self, lon, lat):
+        """the same for arrays of points"""
+        free = np.ones(len(lon), bool)
+        mine = np.zeros(len(lon), bool)
+        for i, g in enumerate(self.ll):
+            if not free.any():
+                break
+            hit = np.zeros(len(lon), bool)
+            hit[free] = shapely.contains_xy(g, lon[free], lat[free])
+            if i == self.own_pos:
+                mine |= hit
+            free &= ~hit
+        return mine
+
+    def chains(self, chains):
+        """Cut the chains at OSM nodes. A road segment belongs to the first region whose
+        outline contains both of its nodes (then that region's extract has both nodes), else
+        to the first region containing its middle. Neighbours decide the same way for every
+        segment, so one file's road ends exactly at the node where the other file's road
+        begins. Returns (chains, border nodes)."""
+        if not chains:
+            return chains, set()
+        xy_all = np.concatenate([xy for _, _, _, xy in chains])
+        starts = np.cumsum([0] + [len(xy) for _, _, _, xy in chains])
+        # segment k joins vertex k and k+1 of the concatenation (not across chains)
+        a = np.ones(len(xy_all), bool)
+        a[starts[1:] - 1] = False                    # last vertex of a chain starts no segment
+        ia = np.nonzero(a)[0]
+        mid = (xy_all[ia] + xy_all[ia + 1]) * 0.5
+        owner = np.full(len(ia), -1)
+        for i, g in enumerate(self.merc):            # first region with both nodes inside
+            inside = shapely.contains_xy(g, xy_all[:, 0], xy_all[:, 1])
+            both = inside[ia] & inside[ia + 1] & (owner < 0)
+            owner[both] = i
+        for i, g in enumerate(self.merc):            # else: first region with the middle
+            free = owner == -1
+            if not free.any():
+                break
+            hit = np.zeros(len(ia), bool)
+            hit[free] = shapely.contains_xy(g, mid[free, 0], mid[free, 1])
+            owner[hit] = i + len(self.merc)          # marked, resolved below
+        owner[owner >= len(self.merc)] -= len(self.merc)
+        keep_all = owner == self.own_pos
+        out, border = [], set()
+        pos = 0
+        for cls, label, ow, xy in chains:
+            keep = keep_all[pos:pos + len(xy) - 1]
+            pos += len(xy) - 1
+            if keep.all():
+                out.append((cls, label, ow, xy))
+                continue
+            i = 0
+            n = len(keep)
+            while i < n:
+                if not keep[i]:
+                    i += 1
+                    continue
+                j = i
+                while j < n and keep[j]:
+                    j += 1
+                part = xy[i:j + 1]                   # segments i .. j-1
+                out.append((cls, label, ow, part))
+                if i > 0:
+                    border.add((float(part[0][0]), float(part[0][1])))
+                if j < n:
+                    border.add((float(part[-1][0]), float(part[-1][1])))
+                i = j
+        return out, border
+
+
 def split_tiles(chains, tile_shift):
     """split so every piece starts in the tile it is stored in; a piece ends at the
     first vertex outside that tile (that vertex also starts the next piece)."""
@@ -255,15 +375,45 @@ def _seg_dist(p, a, b):
     return np.sqrt(((p[:, None, :] - proj) ** 2).sum(2)).min(1)
 
 
+def _near(pts, poly, lim):
+    """every point within lim of the polyline? Same arithmetic as _seg_dist (so the same
+    decisions), in plain Python: the inputs are small and it stops at the first point that
+    is too far, which is much faster than numpy here."""
+    sqrt = math.sqrt
+    segs = []
+    for i in range(len(poly) - 1):
+        ax, ay = poly[i]
+        bx, by = poly[i + 1]
+        abx, aby = bx - ax, by - ay
+        L2 = abx * abx + aby * aby
+        segs.append((ax, ay, abx, aby, L2 if L2 != 0 else 1e-12))
+    for px, py in pts:
+        best = math.inf
+        for ax, ay, abx, aby, L2 in segs:
+            t = ((px - ax) * abx + (py - ay) * aby) / L2
+            t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+            dx = px - (ax + t * abx)
+            dy = py - (ay + t * aby)
+            d = sqrt(dx * dx + dy * dy)
+            if d < best:
+                best = d
+                if best <= lim:
+                    break
+        if best > lim:
+            return False
+    return True
+
+
 def _ok(P, Q, s, orig, tol):
     """decoded element within tol of the source polyline, both ways. The arc is
-    flattened with error f, so the check uses tol - f to bound the true arc."""
+    flattened with error f, so the check uses tol - f to bound the true arc.
+    orig: list of (x, y)"""
     f = tol * 0.03
     lim = tol - f
-    pts = np.array([P] + arc_flatten(P, Q, s, f))
-    if len(orig) > 2 and _seg_dist(orig[1:-1], pts[:-1], pts[1:]).max() > lim:
+    pts = [(float(P[0]), float(P[1]))] + arc_flatten(P, Q, s, f)
+    if len(orig) > 2 and not _near(orig[1:-1], pts, lim):
         return False
-    return _seg_dist(pts, orig[:-1], orig[1:]).max() <= lim
+    return _near(pts, orig, lim)
 
 
 def _circle_sagitta(P, v, Q):
@@ -293,6 +443,7 @@ def fit_piece(xy, tol, pins=None, override=None):
             if o is not None:
                 q[i] = o
     n = len(q)
+    xyl = [(float(a), float(b)) for a, b in xy]
     stops = [k for k in range(1, n) if pins is not None and pins[k]] + [n - 1]
     P = (int(q[0][0]), int(q[0][1]))
     tan = None
@@ -312,7 +463,7 @@ def fit_piece(xy, tol, pins=None, override=None):
                 if fails >= 3:
                     break
                 continue
-            orig = xy[i:j + 1]
+            orig = xyl[i:j + 1]
             found = None
             if _ok(P, Q, 0, orig, tol):
                 found = (0, 0)
@@ -321,7 +472,7 @@ def fit_piece(xy, tol, pins=None, override=None):
                 if s is not None and _ok(P, Q, s, orig, tol):
                     found = (2, s)
             if found is None and j - i >= 2:
-                cand = [c for c in (_circle_sagitta(P, v, Q) for v in xy[i + 1:j]) if c is not None]
+                cand = [c for c in (_circle_sagitta(P, v, Q) for v in xyl[i + 1:j]) if c is not None]
                 if cand:
                     s = int(round(0.5 * (min(cand) + max(cand))))
                     c = math.hypot(Q[0] - P[0], Q[1] - P[1])
@@ -835,6 +986,11 @@ def main():
     ap.add_argument("--region-id", default=None, help="short region name stored in the file")
     ap.add_argument("--poly", help="region outline (.poly, e.g. from Geofabrik); roads are clipped to it")
     ap.add_argument("--bbox", help="region outline as minlon,minlat,maxlon,maxlat")
+    ap.add_argument("--partition", nargs="+", metavar="POLY",
+                    help="outlines (.poly files or folders) of all neighbouring regions, own one "
+                         "included: overlaps are split so that every road, house number and place is "
+                         "in exactly one file, and roads join exactly at shared OSM nodes. Use the "
+                         "same set for every region (needs --poly)")
     ap.add_argument("--tol", type=float, default=2.0, help="max deviation from OSM in metres (default 2)")
     ap.add_argument("--grid", type=float, default=1.0,
                     help="target coordinate grid in metres; actual grid is the next power of two (default 1)")
@@ -869,7 +1025,9 @@ def main():
             if t not in minimap_places_enc.PLACE_TYPES:
                 raise SystemExit(f"unknown place type {t}; use {', '.join(minimap_places_enc.PLACE_TYPES)}")
             h.place_types[t] = minimap_places_enc.PLACE_TYPES.index(t)
-    h.apply_file(a.input, locations=True, idx="flex_mem")
+    # osmium passes only roads, house numbers and places on to Python (filtered in C++)
+    keys = ["highway"] + (["addr:housenumber"] if a.addresses else []) + (["place"] if a.places else [])
+    h.apply_file(a.input, locations=True, idx="flex_mem", filters=[osmium.filter.KeyFilter(*keys)])
     print(f"read {len(h.ways)} ways in {time.time() - t0:.0f} s")
 
     region_ll = None
@@ -904,9 +1062,20 @@ def main():
     if region_ll is not None:
         region = shapely.transform(region_ll, lambda c: np.array(
             [lonlat_to_merc(x, y, bits) for x, y in c]))
-    seen = {(float(x), float(y)) for c in chains for x, y in c[3]}
-    chains = clip_region(chains, region)
-    border = {(float(x), float(y)) for c in chains for x, y in (c[3][0], c[3][-1])} - seen
+    part = None
+    if a.partition:
+        if not a.poly:
+            raise SystemExit("--partition needs --poly (the own outline)")
+        polys, own_k = read_partition(a.partition, a.poly)
+        part = Partition(polys, own_k, lambda g: shapely.transform(g, lambda c: np.array(
+            [lonlat_to_merc(x, y, bits) for x, y in c])))
+        print(f"partition: {len(polys)} outlines, this region is no. {own_k + 1} ({polys[own_k][0]}), "
+              f"{len(part.ll) - 1} neighbour(s) overlap it")
+        chains, border = part.chains(chains)
+    else:
+        seen = {(float(x), float(y)) for c in chains for x, y in c[3]}
+        chains = clip_region(chains, region)
+        border = {(float(x), float(y)) for c in chains for x, y in (c[3][0], c[3][-1])} - seen
     pieces = split_tiles(chains, bits - tile_level)
     print(f"{len(chains)} chains -> {len(pieces)} pieces")
 
@@ -922,8 +1091,15 @@ def main():
     builder = None
     if a.addresses:
         import minimap_addr_enc
-        prepared_ll = shapely.prepared.prep(region_ll) if region_ll is not None else None
-        contains = (lambda lon, lat: prepared_ll.contains(shapely.Point(lon, lat))) if prepared_ll else None
+        contains = None                         # region test; .many tests arrays at once
+        if region_ll is not None or part:
+            def contains(lon, lat):
+                return bool(contains.many(np.array([lon]), np.array([lat]))[0])
+            if part:
+                contains.many = part.mine_many
+            else:
+                shapely.prepare(region_ll)
+                contains.many = lambda lon, lat: shapely.contains_xy(region_ll, lon, lat)
 
         def builder(tile_order):
             return minimap_addr_enc.build(h.addresses, pieces, fits, tile_order, bits, bits - tile_level,
@@ -932,7 +1108,7 @@ def main():
     if a.places:
         prep = shapely.prepared.prep(region_ll) if region_ll is not None else None
         for lon, lat, t, name in h.places:
-            if prep is None or prep.contains(shapely.Point(lon, lat)):
+            if (part.mine_ll(lon, lat) if part else prep is None or prep.contains(shapely.Point(lon, lat))):
                 x, y = lonlat_to_merc(lon, lat, bits)
                 places.append((int(round(x)), int(round(y)), t, name))
     st = write_file(a.output, rid, bits, tile_level, pieces, fits, flags, read_timestamp(a.input), builder,

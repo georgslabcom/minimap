@@ -7,6 +7,7 @@ is placed within --addr-error metres of its true position on the road.
 Everything else ("12a", "12-14", addr:place villages, no road nearby) is stored as an
 individual point with its number text.
 """
+import bisect
 import collections
 import re
 import struct
@@ -133,7 +134,15 @@ def build(addresses, pieces, fits, tile_order, bits, tile_shift, unit_m, region_
     by_street = collections.defaultdict(list)
     points = []                # (x, y, text, name, postcode)
     stats = collections.Counter()
-    for lon, lat, hn, street, place, pc in addresses:
+    # region test for all addresses at once (one call per outline, not per address)
+    inside = None
+    if region_contains is not None:
+        if hasattr(region_contains, "many"):
+            inside = region_contains.many(np.array([a[0] for a in addresses], dtype=np.float64),
+                                          np.array([a[1] for a in addresses], dtype=np.float64))
+        else:
+            inside = [region_contains(a[0], a[1]) for a in addresses]
+    for ai, (lon, lat, hn, street, place, pc) in enumerate(addresses):
         key = (street or place, pc, hn.strip())
         if key in seen:
             stats["duplicate"] += 1
@@ -143,7 +152,7 @@ def build(addresses, pieces, fits, tile_order, bits, tile_shift, unit_m, region_
                           for a, b in with_pc.get((street or place, hn.strip()), ())):
             stats["duplicate without postcode"] += 1
             continue
-        if region_contains is not None and not region_contains(lon, lat):
+        if inside is not None and not inside[ai]:
             stats["outside region"] += 1
             continue
         x, y = lonlat_to_merc(lon, lat, bits)
@@ -188,13 +197,13 @@ def build(addresses, pieces, fits, tile_order, bits, tile_shift, unit_m, region_
         if k not in polys:
             P = piece_polyline(fits[k])
             d = np.sqrt(((P[1:] - P[:-1]) ** 2).sum(1))
-            polys[k] = (P, np.concatenate([[0.0], np.cumsum(d)]))
+            polys[k] = (P.tolist(), np.concatenate([[0.0], np.cumsum(d)]).tolist())
         P, cum = polys[k]
         sp = min(max(sp, 0.0), cum[-1])
-        i = min(int(np.searchsorted(cum, sp, side="right")), len(P) - 1)
+        i = min(bisect.bisect_right(cum, sp), len(P) - 1)
         seg = cum[i] - cum[i - 1]
         t = 0.0 if seg == 0 else (sp - cum[i - 1]) / seg
-        return P[i - 1] + t * (P[i] - P[i - 1])
+        return (P[i - 1][0] + t * (P[i][0] - P[i - 1][0]), P[i - 1][1] + t * (P[i][1] - P[i - 1][1]))
 
     leftover = []
     # ranges per tile
@@ -241,11 +250,14 @@ def build(addresses, pieces, fits, tile_order, bits, tile_shift, unit_m, region_
     # second pass: a letter number may join any range of its street and postcode that
     # contains its base number, if the base's position is within the limit
     by_base = collections.defaultdict(list)
+    wanted = {(street, pc, b) for street, pc, b, *_ in leftover}    # only bases someone asks for
     for tile, rl in tile_ranges.items():
         for r in rl:
             idx, s0, side, first, last, step, s1, pc, k, sfx = r
             nums = [first] if step == 0 else range(first, last + 1, step)
             for b in nums:
+                if (street_of[k], pc, b) not in wanted:
+                    continue
                 sp = s0 if last == first else s0 + (b - first) * (s1 - s0) / (last - first)
                 by_base[(street_of[k], pc, b)].append((r, _xy_at(k, sp * unit)))
     for street, pc, b, letter, (qx, qy), x, y, hn in leftover:

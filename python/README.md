@@ -1,92 +1,101 @@
-# minimap – Python tools
+# minimap
 
-Turn OpenStreetMap extracts into compact `.mmap` road maps, then view, inspect and search
-them. The byte format is specified in [`FORMAT.md`](FORMAT.md); the C driver for
-microcontrollers is in [`../c`](../c).
+Compact road maps for microcontrollers: OpenStreetMap streets and names, stored as
+lines and circular arcs, one file per region.
 
 | File | Purpose |
 |---|---|
-| `minimap_encode.py` | `.osm.pbf` → `.mmap` encoder |
-| `minimap_read.py` | reader library and command-line tool |
-| `minimap_view.py` | desktop map viewer |
-| `download_germany.sh` | download and encode all German states in one go |
+| `minimap_encode.py` | OSM `.osm.pbf` → `.mmap` (needs `pip install osmium numpy shapely`) |
+| `minimap_read.py` | reader library + CLI, Python standard library only |
+| `minimap_view.py` | desktop viewer for `.mmap` files (tkinter, standard library only) |
+| `minimap_common.py` | shared code (bit codes, Huffman, projection, arc maths) |
+| `FORMAT.md` | byte-level specification for other implementations (e.g. C on an MCU) |
 
-## Requirements
-
-- Python 3
-- Encoder only: `pip install osmium numpy shapely`
-- Viewer only: tkinter (included with the python.org installers; on Debian/Ubuntu
-  `sudo apt install python3-tk`)
-
-The reader needs nothing beyond the standard library.
-
-## 1. Encode a map
-
-Download a region from [Geofabrik](https://download.geofabrik.de), both the `.osm.pbf` and
-its `.poly` outline, then:
+## Encode
 
 ```sh
+# one region, clipped to its Geofabrik outline
 python3 minimap_encode.py hamburg-latest.osm.pbf hamburg.mmap \
         --region-id hamburg --poly hamburg.poly
+
+# options
+--tol 2.0          max deviation from OSM in metres (default 2)
+--grid 1.0         coordinate grid in metres (rounded down to a power of two)
+--exclude service  drop classes (comma list); --classes sets the full list
+--oneway           store a one-way bit per piece (+1.5 % size)
+--routing          junction markers + one-way bits for route search (implies --oneway, +0.8 %)
+--addresses        store house numbers with postcodes, searchable (format 1.1)
+--addr-error 100   max position error of an interpolated house number along the road (m)
+--addr-attach 100  max distance between a house and its street to join a range (m)
+--places           store place names (OSM place=city, town, village)
+--place-types city,town,village   which of these to store
+--bbox minlon,minlat,maxlon,maxlat   region outline instead of --poly
+--partition POLY|DIR ...  outlines of all neighbouring regions (own one included), e.g. the
+                   folder with all .poly files: overlapping outlines (Geofabrik) are split so
+                   that neighbouring files join exactly and store nothing twice. Use the same
+                   set for every region, and extracts of the same day.
+--coord-bits / --tile-level          fix the grid for a whole set of regions
 ```
 
-Common options:
+For a set of neighbouring regions, use the outlines that come with the extracts
+(Geofabrik publishes a `.poly` per region) and pass the same `--coord-bits` and
+`--tile-level` to every file (for Germany, for example, `--coord-bits 25 --tile-level 13`).
+Roads crossing a border are then cut at the same point in both files.
 
-| Option | Effect |
-|---|---|
-| `--bbox minlon,minlat,maxlon,maxlat` | clip to a box instead of `--poly` |
-| `--tol 2.0` | max deviation from OSM in metres (default 2) |
-| `--exclude service` | drop road classes (comma list) |
-| `--routing` | add data for route search (includes `--oneway`) |
-| `--addresses` | add searchable house numbers and postcodes |
-| `--places` | add city, town and village names |
-| `--coord-bits 25 --tile-level 13` | fix the grid; use the same values for neighbouring regions so roads meet exactly at borders |
-
-`python3 minimap_encode.py -h` lists all options.
-
-To encode every German state (or a few of them) with matching grids:
+## View
 
 ```sh
-./download_germany.sh                  # all 16 states → ./germany/mmap/*.mmap
-./download_germany.sh hamburg bremen   # only these
-./download_germany.sh --list           # show available states
+python3 minimap_view.py hamburg.mmap                 # several region files at once are fine
+python3 minimap_view.py hamburg.mmap --center 9.993,53.552 --zoom 16
 ```
 
-Re-running only downloads and encodes what has changed. Large states need several GB of
-RAM and tens of minutes.
+Drag to pan, mouse wheel to zoom, click a road for its name, class, length, elements and
+tile, or a house number for its address. The search bar finds streets (suggestions after
+3 letters) and addresses (street + number + optional postcode) in all open files.
+House numbers appear below about 1.3 m per pixel; brown ones are individual points.
+Place names are drawn by size: cities from far out, towns closer in, villages closer still;
+typing a place name in the search bar finds the place. Keys: `p` place names, `h` house numbers, `+`/`-` zoom, arrows pan, `Home` fit, `l` street names, `a` all classes at
+every zoom, `e` show lines/arcs, `g` tile grid with tile sizes, `r` region boxes,
+`o` open, `i` file info, `q` quit. Like a microcontroller, the viewer reads only the tiles
+on screen, and only the major road classes when zoomed out.
 
-## 2. View a map
+tkinter comes with the python.org installers for Windows and macOS; on Debian/Ubuntu
+install `python3-tk`.
+
+## Read
 
 ```sh
-python3 minimap_view.py hamburg.mmap
-python3 minimap_view.py hamburg.mmap sh.mmap --center 9.993,53.552 --zoom 16
+python3 minimap_read.py info   hamburg.mmap
+python3 minimap_read.py verify hamburg.mmap              # CRC + decode everything
+python3 minimap_read.py geojson a.mmap b.mmap -o view.geojson --bbox 9.99,53.55,10.01,53.56
+python3 minimap_read.py search hamburg.mmap sh.mmap --street "Elbchaussee" --number 186
 ```
-
-Drag to pan, scroll to zoom, click a road for details. The search bar finds streets,
-addresses and places. Keys: `+`/`-` zoom, arrows pan, `Home` fit, `l` street names,
-`p` place names, `h` house numbers, `g` tile grid, `o` open, `i` file info, `q` quit.
-
-## 3. Read and search
-
-```sh
-python3 minimap_read.py info    hamburg.mmap                 # summary
-python3 minimap_read.py verify  hamburg.mmap                 # CRC check + full decode
-python3 minimap_read.py geojson hamburg.mmap -o out.geojson --bbox 9.99,53.55,10.01,53.56
-python3 minimap_read.py search  hamburg.mmap --street "Elbchaussee" --number 186
-```
-
-`search` takes several files and an optional `--postcode`; without `--number` it also
-looks up place names.
-
-From Python:
 
 ```python
-from minimap_read import MiniMap
-
+from minimap_read import MiniMap, MapSet
 m = MiniMap("hamburg.mmap")
-for p in m.pieces_in_bbox(9.99, 53.55, 10.01, 53.56, max_class=4):  # tertiary and above
+for p in m.pieces_in_bbox(9.99, 53.55, 10.01, 53.56, max_class=4):   # tertiary and above
     name, ref = m.name_and_ref(p.name_index)
-    coords = p.lonlat(m)                                            # [(lon, lat), ...]
+    coords = p.lonlat(m, max_err_m=0.5)                              # [(lon, lat), ...]
 ```
 
-Use `MapSet([...files])` to query several region files together.
+## Results on Hamburg (OSM 2026-11-26, all drivable streets, 8,166 km)
+
+| Variant | Size |
+|---|---|
+| all streets, 2 m tolerance | 551 KiB |
+| without service roads | 247 KiB |
+| with one-way bits | 559 KiB |
+| split into two regions at 10° E | 262 + 290 KiB (+0.3 % in total) |
+
+Every decoded piece was compared with the clipped OSM source: maximum deviation
+1.98 m, mean 0.88 m, all 8,506 names correct. In the two-region split, all 263 roads
+cut at the border meet at identical points in both files.
+
+## Limits of version 1
+
+* Roads connect exactly at their OSM junctions (FORMAT.md 4.1); route search uses
+  distance only: no turn restrictions, speed limits, access rules or bridges/tunnels.
+* No separate low-detail level: zoomed-out views read whole tiles, though they can
+  stop after the major road classes.
+* Encoding speed: about 30 s for Hamburg on 2 cores; a country takes correspondingly longer.

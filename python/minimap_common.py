@@ -6,6 +6,8 @@ small Python ports. See FORMAT.md for the byte-level specification.
 import math
 import struct
 
+import numpy as np
+
 MAGIC = b"MMAP"
 VERSION = 1
 HEADER_SIZE = 64
@@ -82,11 +84,20 @@ def eg_len(u, k):
 
 def best_k(values, kmax=20):
     """exp-Golomb order minimising total length"""
-    if not values:
+    if len(values) == 0:
         return 0
+    u = np.asarray(values, dtype=np.int64) if not isinstance(values, np.ndarray) else values.astype(np.int64)
+    if int(u.max()) >= 1 << 52:                  # beyond exact float bit lengths: plain Python
+        best = None
+        for k in range(kmax + 1):
+            tot = sum(eg_len(int(x), k) for x in values)
+            if best is None or tot < best[0]:
+                best = (tot, k)
+        return best[1]
     best = None
     for k in range(kmax + 1):
-        tot = sum(eg_len(u, k) for u in values)
+        bl = np.frexp(((u >> k) + 1).astype(np.float64))[1]     # bit_length, exact below 2^53
+        tot = int(bl.sum()) * 2 + len(u) * (k - 1)
         if best is None or tot < best[0]:
             best = (tot, k)
     return best[1]

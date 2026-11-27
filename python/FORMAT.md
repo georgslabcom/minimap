@@ -266,8 +266,19 @@ end), clipped to the region outline, and split into pieces: a piece starts insid
 tile that stores it and ends at its first vertex outside that tile. A piece reaches at
 most `max_overhang` tiles beyond its own tile, so **to draw a view, read every tile that
 intersects the view grown by `max_overhang` tiles**, in every region file that overlaps
-the view. Neighbouring regions encoded with the same outline, `coord_bits` and
-`tile_level` cut a crossing road at the same integer point.
+the view.
+
+**Neighbouring regions** must use the same `coord_bits` and `tile_level`, and must not
+overlap. Outlines such as Geofabrik's overlap their neighbours, so the encoder splits the
+overlap (option `--partition` with the outlines of all neighbours): every point belongs to
+the first region, in alphabetical order of the outline files, whose outline contains it. A
+road segment (between two OSM nodes) belongs to the first region that contains both of its
+nodes, else to the first region that contains its middle; house numbers and places belong to
+the region that owns their position. Every file makes the same decision, so each road,
+house number and place is stored once, and a road leaving one file ends exactly at the OSM
+node where it continues in the next file (same integer point: the files join exactly).
+Without `--partition` roads are clipped at the outline itself, which joins exactly only if
+the neighbour was cut at the very same line.
 
 ### 4.1 Junctions and the road graph
 

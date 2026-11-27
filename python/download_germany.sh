@@ -7,11 +7,17 @@
 #   ./download_germany.sh --list                  show the states and their download links
 #
 # Drop it next to minimap_encode.py. Files go to $WORK_DIR (default ./germany):
-#   germany/pbf/<state>-latest.osm.pbf, germany/pbf/<state>.poly, germany/mmap/<state>.mmap
+#   germany/pbf/<state>-latest.osm.pbf, germany/poly/<state>.poly, germany/mmap/<state>.mmap
+#
+# Geofabrik's outlines of neighbouring states overlap. The outlines of ALL states are
+# downloaded first and given to the encoder (--partition): every road, house number and place
+# then goes to exactly one state, and roads join exactly at the borders, so routes can cross
+# them. Encode neighbouring states from downloads of the same day.
 #
 # Run it again later: a state is downloaded only if Geofabrik has a newer file, and encoded
-# only if its .pbf is newer than its .mmap (FORCE=1 encodes again anyway). States are done
-# one after the other, which also keeps the load on Geofabrik's free server low.
+# only if its .pbf, an outline or the encode command changed (FORCE=1 encodes again anyway).
+# States are done one after the other, which also keeps the load on Geofabrik's free server
+# low.
 #
 # Needs: bash 4.4 or newer, curl, python3 with the encoder's packages (osmium, shapely, numpy).
 # Large states take long and need a lot of RAM to encode (Bayern, Nordrhein-Westfalen,
@@ -31,8 +37,8 @@ WORK_DIR="${WORK_DIR:-./germany}"
 # grid: then roads (and routes) join exactly at the state borders. Placeholders, replaced
 # for every state:
 #   {pbf} input .osm.pbf   {poly} region outline   {out} output .mmap   {id} state id
-#   {encoder} minimap_encode.py next to this script
-ENCODE='python3 "{encoder}" "{pbf}" "{out}" --region-id "{id}" --poly "{poly}" --coord-bits 25 --tile-level 13 --exclude service --addresses --addr-attach 200 --places --routing'
+#   {polys} folder with the outlines of all states   {encoder} minimap_encode.py next to this script
+ENCODE='python3 "{encoder}" "{pbf}" "{out}" --region-id "{id}" --poly "{poly}" --partition "{polys}" --coord-bits 25 --tile-level 13 --exclude service --addresses --addr-attach 200 --places --routing'
 
 # used when Geofabrik's index (index-v1-nogeom.json) cannot be read
 FALLBACK_STATES="baden-wuerttemberg bayern berlin brandenburg bremen hamburg hessen
@@ -105,7 +111,7 @@ EOF
 }
 
 # ---------------------------------------------------------------- main
-mkdir -p "$WORK_DIR/pbf" "$WORK_DIR/mmap" || exit 1
+mkdir -p "$WORK_DIR/pbf" "$WORK_DIR/poly" "$WORK_DIR/mmap" || exit 1
 mapfile -t STATES < <(list_states)
 if [ "${#STATES[@]}" -eq 0 ]; then
     log "no states found"; exit 1
@@ -122,6 +128,28 @@ done
 ENCODER="$HERE/minimap_encode.py"
 [ -f "$ENCODER" ] || { log "minimap_encode.py not found next to this script ($HERE)"; exit 1; }
 
+# the outline of a state: next to its .pbf (old and new server layout), else the classic place
+fetch_poly() {
+    local id=$1 pbf_url=$2 u
+    for u in "${pbf_url%/*}/$id.poly" "$BASE_URL/$REGION_PATH/$id.poly" "$BASE_URL/$REGION_PATH/$id/$id.poly"; do
+        fetch "$u" "$WORK_DIR/poly/$id.poly" 2>/dev/null >/dev/null && return 0
+    done
+    return 1
+}
+
+# outlines of ALL states first: each state's encoding needs its neighbours' outlines
+log "outlines of all states"
+for row in "${STATES[@]}"; do
+    id=${row%% *}
+    [[ "$id" =~ ^[a-z0-9-]+$ ]] || continue
+    if ! fetch_poly "$id" "${row#* }"; then
+        log "no .poly file found for $id: without it the overlaps cannot be split, stopping"
+        exit 1
+    fi
+done
+POLYS="$WORK_DIR/poly"
+newest_poly=$(ls -t "$POLYS"/*.poly | head -1)
+
 failed=()
 summary=()
 for row in "${STATES[@]}"; do
@@ -133,7 +161,7 @@ for row in "${STATES[@]}"; do
     fi
     log "== $id"
     pbf="$WORK_DIR/pbf/$id-latest.osm.pbf"
-    poly="$WORK_DIR/pbf/$id.poly"
+    poly="$POLYS/$id.poly"
     out="$WORK_DIR/mmap/$id.mmap"
 
     old_pbf_time=$( [ -f "$pbf" ] && stat -c %Y "$pbf" 2>/dev/null || stat -f %m "$pbf" 2>/dev/null || echo 0 )
@@ -145,29 +173,23 @@ for row in "${STATES[@]}"; do
         failed+=("$id"); continue
     fi
 
-    # the outline: next to the .pbf (old and new server layout), else the classic place
-    got_poly=0
-    for u in "${pbf_url%/*}/$id.poly" "$BASE_URL/$REGION_PATH/$id.poly" "$BASE_URL/$REGION_PATH/$id/$id.poly"; do
-        if fetch "$u" "$poly" 2>/dev/null; then got_poly=1; break; fi
-    done
-    if [ $got_poly = 0 ]; then
-        log "  no .poly file found for $id"; failed+=("$id"); continue
-    fi
-
-    if [ "${FORCE:-0}" != 1 ] && [ -s "$out" ] && [ "$out" -nt "$pbf" ] && [ "$out" -nt "$poly" ]; then
+    cmd=${ENCODE//\{encoder\}/$ENCODER}
+    cmd=${cmd//\{pbf\}/$pbf}
+    cmd=${cmd//\{polys\}/$POLYS}
+    cmd=${cmd//\{poly\}/$poly}
+    cmd=${cmd//\{out\}/$out.part}
+    cmd=${cmd//\{id\}/$id}
+    if [ "${FORCE:-0}" != 1 ] && [ -s "$out" ] && [ "$out" -nt "$pbf" ] && [ "$out" -nt "$newest_poly" ] &&
+       [ "$(cat "$out.cmd" 2>/dev/null)" = "$cmd" ]; then
         log "  $(basename "$out") is up to date ($(du -h "$out" | cut -f1))"
         summary+=("$id $(du -k "$out" | cut -f1) KiB (unchanged)")
         continue
     fi
-    cmd=${ENCODE//\{encoder\}/$ENCODER}
-    cmd=${cmd//\{pbf\}/$pbf}
-    cmd=${cmd//\{poly\}/$poly}
-    cmd=${cmd//\{out\}/$out.part}
-    cmd=${cmd//\{id\}/$id}
     log "  encoding: $cmd"
     t0=$(date +%s)
     if eval "$cmd"; then
         mv -f "$out.part" "$out"
+        printf '%s' "$cmd" > "$out.cmd"      # encoded with this command (re-encode if it changes)
         dt=$(( $(date +%s) - t0 ))
         log "  wrote $out ($(du -h "$out" | cut -f1)) in ${dt} s"
         summary+=("$id $(du -k "$out" | cut -f1) KiB (${dt} s)")
