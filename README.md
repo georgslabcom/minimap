@@ -17,8 +17,8 @@ viewing and inspection on the desktop.
 
 ## Features
 
-- **Small files.** All drivable streets of Hamburg (8,166 km) fit in 551 KiB at 2 m
-  accuracy, or 247 KiB without service roads.
+- **Small files.** All drivable streets of Hamburg (8,166 km) fit in ~600 KiB at 2 m
+  accuracy without service roads.
 - **Accurate.** Every decoded road stays within the chosen tolerance of the OSM source.
 - **Made for MCUs.** The driver is C99, has no dependencies beyond libc and allocates no
   memory dynamically. It uses about 1.8 KiB RAM per open map and reads from SPI flash or
