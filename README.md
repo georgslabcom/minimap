@@ -22,10 +22,11 @@ viewing and inspection on the desktop.
 - **Accurate.** Every decoded road stays within the chosen tolerance of the OSM source.
 - **Made for MCUs.** The driver is C99, has no dependencies beyond libc and allocates no
   memory dynamically. It uses about 1.8 KiB RAM per open map and reads from SPI flash or
-  memory-mapped storage.
+  memory-mapped storage. Straight road segments are projected and drawn with integers
+  only, which keeps frames affordable on MCUs without an FPU.
 - **Rendering.** Lines arrive projected, clipped and in drawing order, with casings, street
-  labels and place names placed so they don't overlap. You only supply `line` and `text`
-  callbacks.
+  labels, place names and house numbers placed so they don't overlap. You only supply
+  `line` and `text` callbacks.
 - **Route search.** Fastest car route on the device, with work memory borrowed from the
   tile cache.
 - **Region files.** Neighbouring regions share one grid, so roads and routes join exactly
@@ -102,12 +103,14 @@ The [C README](c/README.md) covers the ports, the tile cache, routing and config
 
 | Measurement | Result |
 |---|---|
-| Driver code size | 21 KiB (x86-64, `-O2`); usually smaller on ARM Thumb-2 |
-| RAM per open map | 1,792 bytes |
-| Label memory | about 1 KiB |
-| Render, 900 × 700 view of central Hamburg, PC | 11–21 ms incl. pixel drawing |
+| Driver code size, without the C library | 31 KiB on Cortex-M (Thumb-2, `-Os`), 41 KiB on RISC-V (RV32IMAC, `-Os`), 55 KiB on x86-64 (`-O2`); a third of it is the optional route search |
+| RAM per open map | 1,844 bytes on a 32-bit CPU |
+| Label memory (street and place labels, house-number grid) | about 1.5 KiB |
+| Tile cache bookkeeping (optional, without its buffer) | 2.9 KiB on a 32-bit CPU with the default of 96 tiles |
+| Route search context (static) | 3.1 KiB on a 32-bit CPU |
+| Render, 900 × 700 view of central Hamburg, x86 | 11–21 ms incl. pixel drawing |
 | Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, no cache) | 92–176 ms per frame |
-| Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, 200kB cache | 1–30 ms per frame |
+| Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, 200 kB cache) | 1–30 ms per frame |
 
 ## Verification
 
@@ -133,7 +136,6 @@ Optional parts are announced by header flags.
 Not supported yet:
 
 - Turn restrictions, speed limits and access rules in route search
-- House numbers and address search in the C driver (the Python tools support them)
 - GPS snapping and turn-by-turn instructions
 - Packages for Arduino, PlatformIO and ESP-IDF
 
