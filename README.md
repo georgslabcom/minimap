@@ -111,6 +111,7 @@ The [C README](c/README.md) covers the ports, the tile cache, routing and config
 | Render, 900 × 700 view of central Hamburg, x86 | 11–21 ms incl. pixel drawing |
 | Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, no cache) | 92–176 ms per frame |
 | Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, 200 kB cache) | 1–30 ms per frame |
+| Required flash space (Germany, no service roads) | 67 MB |
 
 ## Verification
 
