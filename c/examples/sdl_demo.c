@@ -1,18 +1,19 @@
 /*
  * minimap emulator (SDL) — the driver used exactly the way a microcontroller project uses
- * it: memory-mapped map files, one static tile cache, static buffers for labels and the
- * route, the same calls (mm_render_cached, mm_route_find borrowing from the cache,
- * mm_route_draw). Develop here first, then run the same code on the device.
+ * it: memory-mapped map files, one static tile cache that also holds the route search's
+ * work memory and the route, a static buffer for labels, the same calls (mm_render_cached,
+ * mm_route_find, mm_route_draw). Develop here first, then run the same code on the device.
  *
  *   sdl_demo [--font file.ttf] [--at lon,lat,zoom] [--size WxH] [--snapshot out.bmp]
- *            [--cache-kb n] [--route-kb n] [--route-points n] [--route-levels near,mid,far]
+ *            [--cache-kb n] [--route-kb n] [--route-levels near,mid,far]
  *            [--route-weight w]
  *            [--route lon,lat,lon,lat] map.mmap [more.mmap ...]
  *
  *   --cache-kb n       tile cache (RAM) in KiB, default 200 like the ESP32-C6 demo; 0 = none
+ *                      (then no route search either: its work memory and the route it
+ *                      finds are kept in the cache, 12 bytes per route point)
  *   --route-kb n       most work memory the route search may borrow from the cache, KiB
  *                      (default three quarters of the cache)
- *   --route-points n   route geometry buffer in points, 12 bytes each (default 1024)
  *   --route-levels a,b,c  road hierarchy in km: all roads within a of start/goal, up to
  *                      tertiary within b, up to secondary within c (default 1.5,6,20)
  *   --route-weight w   search estimate factor: 1 = best route, larger = less memory and
@@ -20,7 +21,8 @@
  *
  * Mouse: drag = pan, wheel = zoom, left click = route start, right click = route goal.
  * Keys:  + / - zoom, arrows pan, s / g = start / goal at the view centre, r = clear route,
- *        c = casing on/off, l = labels (all / places only / streets only / none), q = quit.
+ *        c = casing on/off, l = labels (all / places only / streets only / none),
+ *        n = house numbers on/off, q = quit.
  * The bar at the top shows the RAM the driver uses and the timings of the last frame.
  */
 #include <math.h>
@@ -37,9 +39,7 @@
 #ifndef EMU_CACHE_KB
 #define EMU_CACHE_KB 200            /* same as DEMO_CACHE_KB on the ESP32-C6 */
 #endif
-#define EMU_MAX_MAPS 32
-#define EMU_ROUTE_POINTS 1024       /* route geometry buffer: 12 bytes per point */
-#define EMU_ROUTE_POINTS_MAX 16384
+#define EMU_MAX_MAPS 16
 #define BAR_H 50                    /* debug bar, pixels */
 
 static mm_map s_maps[EMU_MAX_MAPS];
@@ -48,8 +48,7 @@ static int s_n;
 static uint8_t s_cache_buf[2048 * 1024];   /* the emulator may use less of it (--cache-kb) */
 static mm_cache s_cache;
 static mm_render_mem s_mem;
-static mm_route_pt s_route_pts[EMU_ROUTE_POINTS_MAX];   /* the emulator uses --route-points of it */
-static mm_route s_route;
+static mm_route s_route;                   /* its points are in the cache buffer */
 
 /* ---------------------------------------------------------------- storage port */
 /* The file is loaded into one block, like a flash partition mapped into the address space
@@ -106,7 +105,7 @@ static void draw_line(void *user, int16_t x0, int16_t y0, int16_t x1, int16_t y1
 
 static TTF_Font *font_of(screen *s, const mm_style *st)
 {
-    int t = st->cls - MM_PLACE_CLASS;
+    int t = st->cls == MM_NUMBER_CLASS ? -1 : st->cls - MM_PLACE_CLASS;
     return t >= 0 && t < 3 && s->place[t] ? s->place[t] : s->font;
 }
 
@@ -142,6 +141,16 @@ static void draw_text(void *user, const char *utf8, int16_t x, int16_t y, float 
 {
     screen *s = (screen *)user;
     if (!s->font) return;
+    if (st->cls == MM_NUMBER_CLASS) {          /* house numbers: small, brown, centred */
+        SDL_Surface *surf = TTF_RenderUTF8_Blended(s->font, utf8, (SDL_Color){122, 96, 70, 255});
+        if (!surf) return;
+        SDL_Texture *t = SDL_CreateTextureFromSurface(s->ren, surf);
+        SDL_Rect r = {x - surf->w / 2, y + s->y0 - surf->h / 2, surf->w, surf->h};
+        SDL_RenderCopy(s->ren, t, NULL, &r);
+        SDL_DestroyTexture(t);
+        SDL_FreeSurface(surf);
+        return;
+    }
     if (st->cls >= MM_PLACE_CLASS) { draw_place(s, utf8, x, y, st); return; }
     SDL_Surface *surf = TTF_RenderUTF8_Blended(s->font, utf8, (SDL_Color){50, 50, 50, 255});
     if (!surf) return;
@@ -242,14 +251,13 @@ int main(int argc, char **argv)
     double lon = 0, lat = 0, rs[4] = {0};
     float zoom = 0;
     int cache_kb = EMU_CACHE_KB, W = 1000, H = 700, have_start = 0, have_goal = 0;
-    int route_kb = -1, route_points = EMU_ROUTE_POINTS;
-    mm_route_opts ropt = {NULL, 0, 0, 0, 0, 0, NULL, NULL};
+    int route_kb = -1;
+    mm_route_opts ropt = {NULL, 0, 0, 0, 0, 0, NULL, NULL, 0};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--font") && i + 1 < argc) font_path = argv[++i];
         else if (!strcmp(argv[i], "--snapshot") && i + 1 < argc) snapshot = argv[++i];
         else if (!strcmp(argv[i], "--cache-kb") && i + 1 < argc) cache_kb = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--route-kb") && i + 1 < argc) route_kb = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--route-points") && i + 1 < argc) route_points = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--route-weight") && i + 1 < argc) {
             ropt.weight = (float)atof(argv[++i]);
             if (ropt.weight < 1.0f || ropt.weight > 10.0f) {
@@ -287,19 +295,15 @@ int main(int argc, char **argv)
     }
     if (!s_n) {
         fprintf(stderr, "usage: sdl_demo [--font f.ttf] [--at lon,lat,zoom] [--size WxH] [--snapshot out.bmp]\n"
-                        "                [--cache-kb n] [--route-kb n] [--route-points n] [--route-levels a,b,c]\n"
+                        "                [--cache-kb n] [--route-kb n] [--route-levels a,b,c]\n"
                         "                [--route-weight w] [--route lon,lat,lon,lat] map.mmap ...\n");
         return 1;
     }
     if (cache_kb < 0 || cache_kb > 2048) { fprintf(stderr, "--cache-kb: 0 .. 2048\n"); return 1; }
     if (route_kb > cache_kb) { fprintf(stderr, "--route-kb: at most --cache-kb\n"); return 1; }
-    if (route_points < 16 || route_points > EMU_ROUTE_POINTS_MAX) {
-        fprintf(stderr, "--route-points: 16 .. %d\n", EMU_ROUTE_POINTS_MAX);
-        return 1;
-    }
     mm_cache_init(&s_cache, s_cache_buf, (uint32_t)cache_kb * 1024u);
-    s_route.pt = s_route_pts;
-    s_route.cap = (uint32_t)route_points;
+    if (route_kb > 0)
+        ropt.work_max = (uint32_t)route_kb * 1024u;       /* else the driver's default */
     if (zoom == 0) {                         /* centre of the first map's tile grid */
         const mm_header *h = &s_maps[0].h;
         int sh = 32 - h->tile_level;
@@ -364,10 +368,15 @@ int main(int argc, char **argv)
                 case SDLK_UP: lat += step * cos(lat * M_PI / 180.0); break;
                 case SDLK_DOWN: lat -= step * cos(lat * M_PI / 180.0); break;
                 case SDLK_c: d.casing = !d.casing; break;
-                case SDLK_l: d.no_labels = (uint8_t)((d.no_labels + 1) & 3); break;
+                case SDLK_l: d.no_labels = (uint8_t)((d.no_labels & 4) | ((d.no_labels + 1) & 3)); break;
+                case SDLK_n: d.no_labels ^= MM_NO_HOUSE_NUMBERS; break;
                 case SDLK_s: rs[0] = lon; rs[1] = lat; have_start = 1; route_dirty = have_goal; break;
                 case SDLK_g: rs[2] = lon; rs[3] = lat; have_goal = 1; route_dirty = have_start; break;
-                case SDLK_r: have_start = have_goal = 0; s_route.n = 0; route_err = 0; break;
+                case SDLK_r:
+                    have_start = have_goal = 0;
+                    mm_route_release(&s_route, &s_cache);     /* its bytes go back to the cache */
+                    route_err = 0;
+                    break;
                 default: break;
                 }
                 dirty = 1;
@@ -375,17 +384,21 @@ int main(int argc, char **argv)
         }
         if (route_dirty) {
             double t0 = now_ms();
-            uint32_t borrow = route_kb >= 0 ? (uint32_t)route_kb * 1024u : 0;   /* 0 = driver default */
-            route_err = mm_route_find(s_mp, s_n, rs[0], rs[1], rs[2], rs[3], &ropt, &s_cache, NULL, borrow, &s_route);
+            route_err = mm_route_find(s_mp, s_n, rs[0], rs[1], rs[2], rs[3], &ropt, &s_cache, &s_route);
             route_ms = now_ms() - t0;
-            if (route_err)
+            if (route_err == MM_E_LIMIT && s_route.missing_bytes)
+                printf("route %.5f,%.5f -> %.5f,%.5f: error %d after %.1f ms: the cache is %u bytes too small to store "
+                       "the route (search: %u junctions, capacity %u, %u attempt(s))\n",
+                       rs[0], rs[1], rs[2], rs[3], route_err, route_ms, s_route.missing_bytes, s_route.nodes,
+                       s_route.node_cap, s_route.attempts);
+            else if (route_err)
                 printf("route %.5f,%.5f -> %.5f,%.5f: error %d after %.1f ms, %u junctions (capacity %u), %u attempt(s)\n",
                        rs[0], rs[1], rs[2], rs[3], route_err, route_ms, s_route.nodes, s_route.node_cap, s_route.attempts);
             else
                 printf("route %.5f,%.5f -> %.5f,%.5f: %.1f km, %.0f min, %.1f ms, %u junctions (capacity %u, %u KiB), "
-                       "%u attempt(s), %u points\n", rs[0], rs[1], rs[2], rs[3], s_route.length_m / 1000.0,
-                       s_route.time_s / 60.0, route_ms, s_route.nodes, s_route.node_cap, s_route.work_bytes / 1024,
-                       s_route.attempts, s_route.n);
+                       "%u attempt(s), %u points (%u bytes kept in the cache)\n", rs[0], rs[1], rs[2], rs[3],
+                       s_route.length_m / 1000.0, s_route.time_s / 60.0, route_ms, s_route.nodes, s_route.node_cap,
+                       s_route.work_bytes / 1024, s_route.attempts, s_route.n, s_cache.lent);
             fflush(stdout);
             route_cache_used = s_cache.used;
             route_dirty = 0;
@@ -416,32 +429,37 @@ int main(int argc, char **argv)
             SDL_RenderFillRect(ren, &bar);
             char l1[256], l2[256], l3[256];
             uint32_t ram_maps = (uint32_t)(s_n * sizeof(mm_map));
-            uint32_t pts_bytes = (uint32_t)(route_points * sizeof(mm_route_pt));
             uint32_t ram_fixed = ram_maps + (uint32_t)sizeof(mm_render_mem) + (uint32_t)sizeof(mm_cache) +
-                                 mm_route_static_size() + pts_bytes;
+                                 mm_route_static_size();
+            /* the cache buffer: tiles in the lower part, the route (if any) lent at its top */
             snprintf(l1, sizeof l1,
-                     "RAM %u KiB fixed (maps %u B, labels %u B, cache ctl %u B, route ctx %u B, route pts %u B)"
-                     " + cache %u/%u KiB (%u tiles)",
+                     "RAM %u KiB fixed (maps %u B, labels %u B, cache ctl %u B, route ctx %u B)"
+                     " + cache %u KiB: tiles %u of %u KiB (%u tiles), route %u B",
                      (ram_fixed + 1023) / 1024, ram_maps, (unsigned)sizeof(mm_render_mem), (unsigned)sizeof(mm_cache),
-                     mm_route_static_size(), pts_bytes, s_cache.used / 1024,
-                     s_cache.size / 1024, s_cache.n);
+                     mm_route_static_size(), (s_cache.size + s_cache.lent) / 1024, s_cache.used / 1024,
+                     s_cache.size / 1024, s_cache.n, s_cache.lent);
             char rt[200];
             if (have_start && have_goal && route_err == 0 && s_route.n)
                 snprintf(rt, sizeof rt, "route %.1f km, %.0f min | search %.1f ms, %u of %u junctions in %u KiB borrowed"
-                         " from the cache, %u expanded, %u tile visits, %u attempt(s) | %u points",
+                         " from the cache (%u pass-through points not stored), %u expanded, %u tile visits,"
+                         " %u attempt(s) | %u points",
                          s_route.length_m / 1000.0, s_route.time_s / 60.0, route_ms, s_route.nodes,
-                         s_route.node_cap, s_route.work_bytes / 1024, s_route.expanded, s_route.tile_visits,
+                         s_route.node_cap, s_route.work_bytes / 1024, s_route.passed, s_route.expanded,
+                         s_route.tile_visits,
                          s_route.attempts, s_route.n);
             else if (have_start && have_goal)
                 snprintf(rt, sizeof rt, "route error %d (%s), %.0f ms", route_err,
                          route_err == MM_E_NOROAD ? "no road near start/goal" :
                          route_err == MM_E_NOROUTE ? "not connected" :
-                         route_err == MM_E_LIMIT ? "out of memory (junctions or route points)" : "data", route_ms);
+                         route_err != MM_E_LIMIT ? "data" :
+                         s_route.missing_bytes ? "cache too small to store the route" :
+                         s_cache.size + s_cache.lent == 0 ? "no cache" : "cache too small for the search (junctions)",
+                         route_ms);
             else
                 snprintf(rt, sizeof rt, "route: left click = start, right click = goal");
-            snprintf(l2, sizeof l2, "z%.2f %.5f %.5f | render %.1f ms (%u tiles, %u lines, %u labels, %u places, cache %u hits"
+            snprintf(l2, sizeof l2, "z%.2f %.5f %.5f | render %.1f ms (%u tiles, %u lines, %u labels, %u places, %u numbers, cache %u hits"
                      " %u decodes)%s | route draw %.1f ms",
-                     zoom, lat, lon, t1 - t0, st.tiles, st.lines, st.labels, st.places, s_cache.hits - h0,
+                     zoom, lat, lon, t1 - t0, st.tiles, st.lines, st.labels, st.places, st.numbers, s_cache.hits - h0,
                      s_cache.misses + s_cache.fallbacks - m0, err ? " RENDER ERROR" : "", t2 - t1);
             snprintf(l3, sizeof l3, "%s", rt);
             (void)route_cache_used;

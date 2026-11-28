@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 199309L
 /* route test: reads "lon0 lat0 lon1 lat1" lines from stdin, prints one result line each.
- *   mm_route_test cache_kb file.mmap [more.mmap]      (work memory: half of the cache) */
+ *   mm_route_test cache_kb file.mmap [more.mmap]
+ * Work memory and the route itself live in the cache (MM_WORK_KB=n limits the work memory). */
 #include <string.h>
 #include <time.h>
 #include "host_io.h"
@@ -21,28 +22,25 @@ int main(int argc, char **argv)
     int cold = getenv("MM_COLD") != NULL;      /* empty cache before each route */
     static mm_cache cache;
     mm_cache_init(&cache, malloc(kb * 1024u), kb * 1024u);
-    static mm_route_pt pts[20000];
     mm_route r;
-    r.pt = pts;
-    r.cap = 20000;
     double a, b, c, d;
     while (scanf("%lf %lf %lf %lf", &a, &b, &c, &d) == 4) {
         struct timespec t0, t1;
         if (cold) mm_cache_clear(&cache);
         clock_gettime(CLOCK_MONOTONIC, &t0);
         uint32_t h0 = cache.hits, m0 = cache.misses;
-        mm_route_opts opt = {NULL, 0, 0, 0, 0, 0, NULL, NULL};
+        mm_route_opts opt = {NULL, 0, 0, 0, 0, 0, NULL, NULL, work_kb * 1024u};
         if (getenv("MM_FAR_M")) opt.far_m = (float)atof(getenv("MM_FAR_M"));
         if (getenv("MM_MID_M")) opt.mid_m = (float)atof(getenv("MM_MID_M"));
         if (getenv("MM_WEIGHT")) opt.weight = (float)atof(getenv("MM_WEIGHT"));
-        int e = mm_route_find(mp, n, a, b, c, d, &opt, &cache, NULL, work_kb * 1024u, &r);
+        int e = mm_route_find(mp, n, a, b, c, d, &opt, &cache, &r);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         printf("%d %.3f %.1f %u %u %u %u %u %u %.2f", e, r.time_s, r.length_m, r.n, r.nodes, r.node_cap,
                r.expanded, r.tile_visits, r.attempts, ms);
         printf(" | %u %u", cache.hits - h0, cache.misses - m0);
         if (r.n)
-            printf(" | %d %d %d %d", pts[0].x, pts[0].y, pts[r.n - 1].x, pts[r.n - 1].y);
+            printf(" | %d %d %d %d", r.pt[0].x, r.pt[0].y, r.pt[r.n - 1].x, r.pt[r.n - 1].y);
         printf("\n");
         fflush(stdout);
     }

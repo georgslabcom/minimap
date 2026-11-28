@@ -55,6 +55,15 @@ typedef struct {
     uint8_t valid, has;
 } ext_slot;
 
+/* a road from the current point to a neighbouring connection point */
+typedef struct {
+    int32_t x, y;
+    float cost;                   /* seconds */
+} edge_t;
+
+#define MAX_EDGES 32              /* roads leaving one junction (real data: < 16) */
+#define MAX_PASS 4096             /* longest run of pass-through points followed at once */
+
 typedef struct {
     mm_map *const *maps;
     int n_maps;
@@ -76,9 +85,18 @@ typedef struct {
     uint16_t u;
     int32_t ux, uy;
     float gu;
+    uint32_t passed;              /* pass-through points skipped */
+    uint16_t *path;               /* the path found: node numbers, goal first (path_list) */
+    uint32_t path_len;
+    /* gather: the roads leaving point (qx, qy) */
+    int32_t qx, qy;
+    edge_t *gout;
+    int gn, gover;
+    int cached_only, missed;      /* follow(): do not read tiles, only use cached ones */
+    edge_t e1[MAX_EDGES], e2[MAX_EDGES];
     /* piece walk */
     int32_t lx, ly;               /* last connection point */
-    int after_u;
+    int after_q;
     uint8_t pcls, pow_;
     int err;
 } rctx_t;
@@ -277,7 +295,7 @@ static void relax(rctx_t *r, int32_t x, int32_t y, float cost)
     relax_k(r, (uint16_t)k, r->gu + cost, r->u, x, y);
 }
 
-/* ---------------------------------------------------------------- expansion */
+/* ---------------------------------------------------------------- the roads at a point */
 static int ex_piece(void *user, uint8_t cls, uint8_t oneway, int32_t sx, int32_t sy)
 {
     rctx_t *r = (rctx_t *)user;
@@ -285,23 +303,35 @@ static int ex_piece(void *user, uint8_t cls, uint8_t oneway, int32_t sx, int32_t
     r->ly = sy;
     r->pcls = cls;
     r->pow_ = oneway;
-    r->after_u = (sx == r->ux && sy == r->uy);
+    r->after_q = (sx == r->qx && sy == r->qy);
     return 0;
+}
+
+static void add_edge(rctx_t *r, int32_t x, int32_t y, float cost)
+{
+    if (r->gn >= MAX_EDGES) {
+        r->gover = 1;
+        return;
+    }
+    r->gout[r->gn].x = x;
+    r->gout[r->gn].y = y;
+    r->gout[r->gn].cost = cost;
+    r->gn++;
 }
 
 static void ex_node(void *user, int32_t x, int32_t y, float len)
 {
     rctx_t *r = (rctx_t *)user;
     float k = r->kcls[r->pcls];
-    if (r->after_u) {                         /* u -> this point, in drawing direction */
+    if (r->after_q) {                         /* q -> this point, in drawing direction */
         if (class_ok(r, r->pcls, x, y))
-            relax(r, x, y, len * k);
-        r->after_u = 0;
+            add_edge(r, x, y, len * k);
+        r->after_q = 0;
     }
-    if (x == r->ux && y == r->uy) {
-        if (!r->pow_ && class_ok(r, r->pcls, r->lx, r->ly))   /* u -> previous point, against it */
-            relax(r, r->lx, r->ly, len * k);
-        r->after_u = 1;
+    if (x == r->qx && y == r->qy) {
+        if (!r->pow_ && class_ok(r, r->pcls, r->lx, r->ly))   /* q -> previous point, against it */
+            add_edge(r, r->lx, r->ly, len * k);
+        r->after_q = 1;
     }
     r->lx = x;
     r->ly = y;
@@ -312,11 +342,82 @@ static int ex_tile(rctx_t *r, mm_map *m, int32_t tx, int32_t ty, const mm_rect *
 {
     (void)arg;
     mm_graph_cb cb = {ex_piece, ex_node, r};
-    r->tile_visits++;
     /* classes by the tile's distance (not the junction's): a tile is always read with the
      * same classes, so the cache never has to decode it again */
-    int e = mm_tile_graph(m, r->cache, tx, ty, tile_cls(r, ext), q, &cb);
+    int cls = tile_cls(r, ext);
+    if (r->cached_only && !mm_cache_has_graph(r->cache, m, tx, ty, cls)) {
+        r->missed = 1;                        /* would need reading: let the search decide */
+        return MM_OK;
+    }
+    r->tile_visits++;
+    int e = mm_tile_graph(m, r->cache, tx, ty, cls, q, &cb);
     return e == MM_E_NOTILE ? MM_OK : e;
+}
+
+/* the usable roads leaving point (x, y): into out[], returns how many or an mm_err */
+static int gather(rctx_t *r, int32_t x, int32_t y, edge_t *out)
+{
+    r->qx = x;
+    r->qy = y;
+    r->gout = out;
+    r->gn = 0;
+    r->gover = 0;
+    mm_rect q = {x, y, x, y};
+    int e = for_tiles(r, &q, ex_tile, NULL);
+    if (e)
+        return e;
+    return r->gover ? MM_E_LIMIT : r->gn;
+}
+
+static int is_goal_end(const rctx_t *r, int32_t x, int32_t y)
+{
+    return (x == r->s1.ax && y == r->s1.ay) || (x == r->s1.bx && y == r->s1.by);
+}
+
+/* Follow the road from 'from' to (x, y) on through pass-through points: points where the
+ * road just continues (no other usable road leaves; the road back is not counted). Only the
+ * point where something happens (a junction, the goal's road) becomes a node of the search;
+ * dead ends are dropped. This keeps the junctions in memory few: tile borders and side
+ * roads that are not allowed at that distance cost nothing.
+ * stop_x/y: reconstruction only, stop there. Returns the end point and its cost, or 0. */
+static int follow(rctx_t *r, int32_t fx, int32_t fy, int32_t *x, int32_t *y, float *cost, int recon,
+                  int32_t stop_x, int32_t stop_y)
+{
+    for (int step = 0; step < MAX_PASS; step++) {
+        if (recon && *x == stop_x && *y == stop_y)
+            return 1;
+        if (is_goal_end(r, *x, *y) || (*x == r->ux && *y == r->uy))
+            return 1;
+        if (!recon && hash_find(r, *x, *y, 0) >= 0)
+            return 1;                         /* already a node of the search */
+        /* the search itself only looks at tiles already in the cache: following a road into
+         * a tile that is not read yet would cost a decode the search may never need. Such a
+         * point simply becomes a node. (Without a cache every tile is read anyway.) */
+        r->cached_only = !recon && r->cache && r->cache->buf && r->cache->size;
+        r->missed = 0;
+        int n = gather(r, *x, *y, r->e2);
+        r->cached_only = 0;
+        if (r->missed)
+            return 1;
+        if (n < 0)
+            return n == MM_E_LIMIT ? 1 : 0;   /* too many roads to tell: keep the point */
+        int only = -1, cnt = 0;
+        for (int i = 0; i < n; i++)
+            if (r->e2[i].x != fx || r->e2[i].y != fy) {
+                only = i;
+                cnt++;
+            }
+        if (cnt != 1)
+            return cnt > 1;                   /* junction: stop there; dead end: drop */
+        fx = *x;
+        fy = *y;
+        *x = r->e2[only].x;
+        *y = r->e2[only].y;
+        *cost += r->e2[only].cost;
+        if (!recon)
+            r->passed++;
+    }
+    return 1;
 }
 
 static void goal_edges(rctx_t *r)
@@ -375,11 +476,16 @@ static int search(rctx_t *r)
         r->uy = n->y;
         r->gu = n->f - heur(r, n->x, n->y);
         r->expanded++;
-        mm_rect q = {n->x, n->y, n->x, n->y};
-        int e = for_tiles(r, &q, ex_tile, NULL);
-        if (e)
-            return e;
+        int ne = gather(r, r->ux, r->uy, r->e1);
+        if (ne < 0)
+            return ne;
         goal_edges(r);
+        for (int i = 0; i < ne && !r->full; i++) {
+            int32_t x = r->e1[i].x, y = r->e1[i].y;
+            float c = r->e1[i].cost;
+            if (follow(r, r->ux, r->uy, &x, &y, &c, 0, 0, 0))
+                relax(r, x, y, c);
+        }
         if (r->full)
             return MM_E_LIMIT;
     }
@@ -555,9 +661,16 @@ static int do_snap(rctx_t *r, int32_t x, int32_t y, float rad, snap *s)
 }
 
 /* ---------------------------------------------------------------- geometry of the result */
+/* where the route's points go: an array of 'cap' points, or nowhere (pt == NULL), which
+ * only counts them */
+typedef struct {
+    mm_route_pt *pt;
+    uint32_t n, cap;
+} ptbuf;
+
 typedef struct {
     rctx_t *r;
-    mm_route *out;
+    ptbuf *out;
     /* edge search: pieces where u and v are consecutive connection points */
     int32_t ux, uy, vx, vy;
     float best;
@@ -565,9 +678,11 @@ typedef struct {
     int32_t btx, bty;
     uint32_t bpiece, bk0, bk1;   /* elements bk0..bk1 (inclusive) form the edge */
     int bback;                   /* 1 = against drawing direction */
+    int bcls;                    /* classes its tile was read with */
     /* walk */
     mm_map *m;
     int32_t tx, ty;
+    int tcls;                    /* classes the tile is read with */
     uint32_t piece, k, kconn;    /* element after the last connection point */
     int32_t lx, ly;
     float acc;
@@ -608,6 +723,7 @@ static void ed_element(void *user, const mm_piece *p, const mm_element *e)
             g->bk0 = g->kconn;
             g->bk1 = g->k;
             g->bback = !fw;
+            g->bcls = g->tcls;
         }
         g->lx = e->x1;
         g->ly = e->y1;
@@ -620,22 +736,31 @@ static void ed_element(void *user, const mm_piece *p, const mm_element *e)
 static int ed_tile(rctx_t *r, mm_map *m, int32_t tx, int32_t ty, const mm_rect *q,
                    const mm_rect *ext, void *arg)
 {
-    (void)ext;
     geoctx *g = (geoctx *)arg;
     g->m = m;
     g->tx = tx;
     g->ty = ty;
+    /* the classes the search read this tile with (ex_tile): it used no road of another
+     * class here, and far from start and goal those few classes are a fraction of the tile */
+    g->tcls = tile_cls(r, ext);
     mm_tile_cb cb = {ed_piece, ed_element, NULL, g};
-    int e = mm_tile_visit(m, r->cache, tx, ty, 255, q, &cb);
+    int e = mm_tile_visit(m, r->cache, tx, ty, g->tcls, q, &cb);
     return e == MM_E_NOTILE ? MM_OK : e;
 }
 
-static int put(mm_route *o, int32_t x, int32_t y, float s)
+static int put(ptbuf *o, int32_t x, int32_t y, float s)
 {
+    if (!o->pt) {
+        o->n++;                               /* counting: every call, so never too few */
+        return MM_OK;
+    }
     if (o->n && o->pt[o->n - 1].x == x && o->pt[o->n - 1].y == y)
         return MM_OK;                         /* zero-length step */
-    if (o->n >= o->cap)
-        return MM_E_LIMIT;
+    if (o->n >= o->cap) {
+        o->pt = NULL;                         /* no room: only count from here on */
+        o->n++;
+        return MM_OK;
+    }
     o->pt[o->n].x = x;
     o->pt[o->n].y = y;
     o->pt[o->n].s = s;
@@ -705,7 +830,7 @@ static void em_element(void *user, const mm_piece *p, const mm_element *e)
     if (k < c->k0 || k > c->k1 || c->err)
         return;
     float t0 = k == c->k0 ? c->t0 : 0.0f, t1 = k == c->k1 ? c->t1 : 1.0f;
-    mm_route *o = c->g->out;
+    ptbuf *o = c->g->out;
     if (t0 == 0.0f && t1 == 1.0f) {
         if (k == c->k0)
             c->err = put(o, e->x0, e->y0, 0.0f);
@@ -724,7 +849,7 @@ static void em_element(void *user, const mm_piece *p, const mm_element *e)
 }
 
 /* reverse the points [from, n) in place: the arcs change direction */
-static void reverse_pts(mm_route *o, uint32_t from)
+static void reverse_pts(ptbuf *o, uint32_t from)
 {
     uint32_t n = o->n - from;
     if (n < 2)
@@ -745,34 +870,33 @@ static void reverse_pts(mm_route *o, uint32_t from)
     p[0].s = first;
 }
 
-static int emit_span(rctx_t *r, mm_route *o, mm_map *m, int32_t tx, int32_t ty, uint32_t piece,
-                     uint32_t k0, float t0, uint32_t k1, float t1, int back)
+/* max_class: classes to read the tile with; the piece must be among them (piece indexes do
+ * not depend on it) */
+static int emit_span(rctx_t *r, ptbuf *o, mm_map *m, int32_t tx, int32_t ty, int max_class,
+                     uint32_t piece, uint32_t k0, float t0, uint32_t k1, float t1, int back)
 {
     geoctx g;
     memset(&g, 0, sizeof g);
     g.r = r;
-    g.out = o;
-    /* the span joins the route at its last point: emit it on its own, then append */
+    /* the span joins the route at its last point: emit it on its own into the free part of
+     * the buffer (no de-duplication against the route), turn it round if needed, then append */
     uint32_t join = o->n;
+    ptbuf tmp = {o->pt ? o->pt + join : NULL, 0, o->pt ? o->cap - join : 0};
+    g.out = &tmp;
     emitctx c = {&g, piece, k0, k1, 0, t0, t1, 0, 0};
     mm_tile_cb cb = {em_piece, em_element, NULL, &c};
-    o->n = join;
-    /* emit into the free part of the buffer, without the de-duplication against the route */
-    mm_route tmp = *o;
-    tmp.pt = o->pt + join;
-    tmp.cap = o->cap - join;
-    tmp.n = 0;
-    g.out = &tmp;
-    int e = mm_tile_visit(m, r->cache, tx, ty, 255, NULL, &cb);
+    int e = mm_tile_visit(m, r->cache, tx, ty, max_class, NULL, &cb);
     if (e)
         return e;
     if (c.err)
         return c.err;
-    if (back) {
-        mm_route rv = tmp;
-        rv.n = tmp.n;
-        reverse_pts(&rv, 0);
+    if (!tmp.pt) {                            /* counting, or the room ended in this span */
+        o->pt = NULL;
+        o->n = join + tmp.n;
+        return MM_OK;
     }
+    if (back)
+        reverse_pts(&tmp, 0);
     /* append: skip the first point if it equals the route's last point */
     uint32_t skip = (join && tmp.n && o->pt[join - 1].x == tmp.pt[0].x && o->pt[join - 1].y == tmp.pt[0].y) ? 1 : 0;
     if (skip)
@@ -827,18 +951,98 @@ static int snap_range(rctx_t *r, const snap *s, uint32_t *ka, uint32_t *kb)
     return MM_OK;
 }
 
-static int build_geometry(rctx_t *r, mm_route *o)
+/* geometry of one road between two neighbouring connection points */
+static int emit_edge(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, int32_t by)
 {
-    /* path: goal -> start through the parents, stored reversed in the (now unused) heap */
+    geoctx g;
+    memset(&g, 0, sizeof g);
+    g.r = r;
+    g.ux = ax;
+    g.uy = ay;
+    g.vx = bx;
+    g.vy = by;
+    mm_rect q = {ax, ay, ax, ay};
+    int e = for_tiles(r, &q, ed_tile, &g);
+    if (e)
+        return e;
+    if (!g.found)
+        return MM_E_FORMAT;
+    return emit_span(r, o, g.bm, g.btx, g.bty, g.bcls, g.bpiece, g.bk0, 0.0f, g.bk1, 1.0f, g.bback);
+}
+
+/* geometry from node a to node b of the path: b may lie several pass-through points down
+ * one of a's roads; find which one (the cheapest that arrives at b), then walk it again */
+static int emit_link(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, int32_t by)
+{
+    edge_t first[MAX_EDGES];
+    int n = gather(r, ax, ay, first);
+    if (n < 0)
+        return n;
+    int best = -1;
+    float best_c = 0.0f;
+    r->ux = ax;                               /* (follow stops at the expanded node) */
+    r->uy = ay;
+    for (int i = 0; i < n; i++) {
+        int32_t x = first[i].x, y = first[i].y;
+        float c = first[i].cost;
+        if (follow(r, ax, ay, &x, &y, &c, 1, bx, by) && x == bx && y == by && (best < 0 || c < best_c)) {
+            best = i;
+            best_c = c;
+        }
+    }
+    if (best < 0)
+        return MM_E_FORMAT;
+    int32_t px = ax, py = ay, x = first[best].x, y = first[best].y;
+    for (int step = 0; step <= MAX_PASS; step++) {
+        int e = emit_edge(r, o, px, py, x, y);
+        if (e)
+            return e;
+        if (x == bx && y == by)
+            return MM_OK;
+        int m = gather(r, x, y, r->e2), only = -1;
+        if (m < 0)
+            return m;
+        for (int i = 0; i < m; i++)
+            if (r->e2[i].x != px || r->e2[i].y != py)
+                only = i;
+        if (only < 0)
+            return MM_E_FORMAT;
+        px = x;
+        py = y;
+        x = r->e2[only].x;
+        y = r->e2[only].y;
+    }
+    return MM_E_FORMAT;
+}
+
+/* The path, goal -> start through the parents, as a list of node numbers. It is written
+ * into the heap, which the search no longer needs, and then moved directly behind the nodes
+ * in use: everything above it in the work memory (unused nodes, the rest of the heap, the
+ * hash table) is free from here on. */
+static int path_list(rctx_t *r)
+{
     uint32_t len = 0;
     uint16_t k = GOAL;
     while (k != START) {
-        if (len >= r->cap)
+        if (len + 1 >= r->cap)
             return MM_E_FORMAT;
         r->heap[len++] = k;
         k = r->node[k].parent;
     }
     r->heap[len++] = START;
+    r->path = (uint16_t *)(void *)(r->node + r->n);
+    memmove(r->path, r->heap, len * sizeof(uint16_t));
+    r->path_len = len;
+    r->heap = r->hash = NULL;                 /* their memory is free now */
+    return MM_OK;
+}
+
+/* The route's points from the path list, into o. If o has no room for them (or none at all,
+ * o->pt == NULL) they are counted instead: o->pt is NULL afterwards and o->n is an upper
+ * bound of their number (no point is dropped as a repetition while counting). */
+static int build_geometry(rctx_t *r, ptbuf *o)
+{
+    uint32_t len = r->path_len;
     o->n = 0;
     uint32_t ka0, kb0, ka1, kb1;
     int e = snap_range(r, &r->s0, &ka0, &kb0);
@@ -852,46 +1056,33 @@ static int build_geometry(rctx_t *r, mm_route *o)
         uint32_t a = back ? s1->k : s0->k, b = back ? s0->k : s1->k;
         float ta = back ? s1->t : s0->t, tb = back ? s0->t : s1->t;
         if (a == b && ta > tb) { float t = ta; ta = tb; tb = t; }
-        e = emit_span(r, o, s0->m, s0->tx, s0->ty, s0->piece, a, ta, b, tb, back);
+        e = emit_span(r, o, s0->m, s0->tx, s0->ty, 255, s0->piece, a, ta, b, tb, back);
         if (!e && o->n == 0)
             e = put(o, s0->x, s0->y, 0.0f);
         return e;
     }
     /* first real node: B (forward) or A (backward) of the start piece */
-    uint16_t v1 = r->heap[len - 2];
+    uint16_t v1 = r->path[len - 2];
     int fw0 = r->node[v1].x == s0->bx && r->node[v1].y == s0->by;
     if (fw0)
-        e = emit_span(r, o, s0->m, s0->tx, s0->ty, s0->piece, s0->k, s0->t, kb0, 1.0f, 0);
+        e = emit_span(r, o, s0->m, s0->tx, s0->ty, 255, s0->piece, s0->k, s0->t, kb0, 1.0f, 0);
     else
-        e = emit_span(r, o, s0->m, s0->tx, s0->ty, s0->piece, ka0, 0.0f, s0->k, s0->t, 1);
+        e = emit_span(r, o, s0->m, s0->tx, s0->ty, 255, s0->piece, ka0, 0.0f, s0->k, s0->t, 1);
     if (e)
         return e;
     for (uint32_t i = len - 2; i >= 2; i--) {
-        uint16_t a = r->heap[i], b = r->heap[i - 1];
-        geoctx g;
-        memset(&g, 0, sizeof g);
-        g.r = r;
-        g.ux = r->node[a].x;
-        g.uy = r->node[a].y;
-        g.vx = r->node[b].x;
-        g.vy = r->node[b].y;
-        mm_rect q = {g.ux, g.uy, g.ux, g.uy};
-        e = for_tiles(r, &q, ed_tile, &g);
-        if (e)
-            return e;
-        if (!g.found)
-            return MM_E_FORMAT;
-        e = emit_span(r, o, g.bm, g.btx, g.bty, g.bpiece, g.bk0, 0.0f, g.bk1, 1.0f, g.bback);
+        uint16_t a = r->path[i], b = r->path[i - 1];
+        e = emit_link(r, o, r->node[a].x, r->node[a].y, r->node[b].x, r->node[b].y);
         if (e)
             return e;
     }
     /* last real node -> goal: from A (forward) or B (backward) */
-    uint16_t vl = r->heap[1];
+    uint16_t vl = r->path[1];
     int fw1 = r->node[vl].x == s1->ax && r->node[vl].y == s1->ay;
     if (fw1)
-        e = emit_span(r, o, s1->m, s1->tx, s1->ty, s1->piece, ka1, 0.0f, s1->k, s1->t, 0);
+        e = emit_span(r, o, s1->m, s1->tx, s1->ty, 255, s1->piece, ka1, 0.0f, s1->k, s1->t, 0);
     else
-        e = emit_span(r, o, s1->m, s1->tx, s1->ty, s1->piece, s1->k, s1->t, kb1, 1.0f, 1);
+        e = emit_span(r, o, s1->m, s1->tx, s1->ty, 255, s1->piece, s1->k, s1->t, kb1, 1.0f, 1);
     return e;
 }
 
@@ -924,16 +1115,100 @@ static int set_work(rctx_t *r, void *work, uint32_t work_size)
     return MM_OK;
 }
 
+/* ---------------------------------------------------------------- the route in the cache */
+/* Store the route the search found. Its points stay lent at the top end of the cache buffer
+ * when everything else goes back to the cache:
+ *
+ *   work memory after the search   | nodes in use | path |......... free ..........|
+ *   while the points are written   | nodes in use | path | points ->               |
+ *   at the end                       back to the cache            |  the n points  |
+ *                                                                  (moved up to the end)
+ *
+ * The points are written into the free part of the work memory, which is the usual case and
+ * needs one pass over the route. They never run into the nodes and the path, which that pass
+ * still reads: where the free part ends, the pass goes on counting only. Then the loan grows
+ * at its lower end by what is missing, the nodes and the path move down, and a second pass
+ * writes the points. If the whole cache buffer is too small for both, there is no route:
+ * MM_E_LIMIT, with the missing bytes reported. */
+static int store_route(rctx_t *r, mm_route *out)
+{
+    mm_cache *c = r->cache;
+    int e = path_list(r);
+    if (e)
+        return e;
+    uint32_t keep = (uint32_t)(r->n * sizeof(rnode) + r->path_len * sizeof(uint16_t) + 3u) & ~3u;
+    uint8_t *top = c->buf + c->size + c->lent;            /* end of the buffer */
+    uint8_t *free0 = (uint8_t *)r->node + keep;
+    if (free0 > top)
+        return MM_E_FORMAT;
+    ptbuf o = {(mm_route_pt *)(void *)free0, 0, (uint32_t)(top - free0) / (uint32_t)sizeof(mm_route_pt)};
+    e = build_geometry(r, &o);
+    if (e)
+        return e;
+    if (!o.pt) {
+        /* no room: o.n points at most. Make the loan large enough for them */
+        uint32_t bytes = o.n * (uint32_t)sizeof(mm_route_pt);
+        uint32_t total = c->size + c->lent;
+        if (keep + bytes > total) {
+            out->missing_bytes = keep + bytes - total;
+            return MM_E_LIMIT;
+        }
+        uint8_t *from = (uint8_t *)r->node;
+        uint8_t *base = (uint8_t *)mm_cache_relend(c, keep + bytes);
+        if (!base)
+            return MM_E_LIMIT;
+        memmove(base, from, keep);
+        r->node = (rnode *)(void *)base;
+        r->path = (uint16_t *)(void *)(r->node + r->n);
+#ifdef MM_ROUTE_DEBUG
+        fprintf(stderr, "store: %u points counted, %u bytes of nodes and path moved down, loan %u of %u bytes\n", o.n,
+                keep, c->lent, total);
+#endif
+        o.pt = (mm_route_pt *)(void *)(top - bytes);
+        o.cap = o.n;
+        e = build_geometry(r, &o);
+        if (e)
+            return e;
+        if (!o.pt)
+            return MM_E_FORMAT;
+    }
+    if (!o.n)
+        return MM_E_FORMAT;
+    /* move the points up to the end of the buffer, and keep exactly their bytes lent */
+    uint32_t bytes = o.n * (uint32_t)sizeof(mm_route_pt);
+    out->pt = (mm_route_pt *)(void *)(top - bytes);
+    memmove(out->pt, o.pt, bytes);
+    out->n = o.n;
+    mm_cache_relend(c, bytes);
+    c->route = 1;
+    return MM_OK;
+}
+
+void mm_route_release(mm_route *r, mm_cache *cache)
+{
+    /* only the route that the cache holds gives its memory back */
+    if (cache && cache->route && r->pt && (const uint8_t *)r->pt == cache->buf + cache->size)
+        mm_cache_return(cache);
+    r->pt = NULL;
+    r->n = 0;
+}
+
 /* ---------------------------------------------------------------- public */
 int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, double lon1, double lat1,
-                  const mm_route_opts *opt, mm_cache *cache, void *work, uint32_t work_size, mm_route *out)
+                  const mm_route_opts *opt, mm_cache *cache, mm_route *out)
 {
-    static const mm_route_opts defaults = {NULL, 0, 0, 0, 0, 0, NULL, NULL};
+    static const mm_route_opts defaults = {NULL, 0, 0, 0, 0, 0, NULL, NULL, 0};
     if (!opt)
         opt = &defaults;
+    /* the cache holds one route: a new search gives the old one up first */
+    if (cache && cache->route)
+        mm_cache_return(cache);
+    out->pt = NULL;
     out->n = 0;
     out->length_m = out->time_s = 0.0f;
+    out->missing_bytes = 0;
     out->nodes = out->node_cap = out->work_bytes = out->expanded = out->tile_visits = out->attempts = 0;
+    out->passed = 0;
     if (n_maps < 1)
         return MM_E_FORMAT;
     int B = maps[0]->h.coord_bits;
@@ -941,6 +1216,8 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
         if (maps[i]->h.coord_bits != B || !(maps[i]->h.flags & MM_FLAG_JUNCTIONS))
             return MM_E_FORMAT;
     out->coord_bits = (uint8_t)B;
+    if (!cache || !cache->buf)
+        return MM_E_LIMIT;                    /* work memory and route live in the cache */
 
     static rctx_t ctx;                 /* ~3 KiB: static, not on the stack */
     rctx_t *r = &ctx;
@@ -952,24 +1229,22 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
     r->yield_user = opt->yield_user;
     /* work memory: borrowed from the cache, a third of the allowed amount first, more if
      * the search runs out of it (a short route then leaves more room for tiles) */
-    uint32_t lend_max = 0, lend = 0;
-    if (!work) {
-        if (!cache || !cache->buf)
-            return MM_E_LIMIT;
-        lend_max = work_size ? work_size : cache->size / 4 * 3;
-        lend = lend_max / 3;
-        if (lend < 4096)
-            lend = lend_max;
-        work = mm_cache_lend(cache, lend);
-        if (!work)
-            return MM_E_LIMIT;
-        work_size = lend;
-    }
-    if (set_work(r, work, work_size)) {
-        if (lend)
-            mm_cache_return(cache);
+    uint32_t lend_max = opt->work_max ? opt->work_max : cache->size / 4 * 3;
+    if (lend_max > cache->size)
+        lend_max = cache->size;
+    uint32_t lend = lend_max / 3;
+    if (lend < 4096)
+        lend = lend_max;
+    void *work = mm_cache_lend(cache, lend);
+    if (!work)
+        return MM_E_LIMIT;
+    if (set_work(r, work, lend)) {
+        mm_cache_return(cache);
         return MM_E_LIMIT;
     }
+    /* a search passes through hundreds of small tiles: let the cache drop them in bulk */
+    uint8_t bulk0 = cache->bulk;
+    cache->bulk = 1;
 
     /* costs */
     double latm = 0.5 * (lat0 + lat1);
@@ -984,8 +1259,8 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
             vmax = sp[i];
     }
     /* weighted A*: an estimate this much above the lower bound narrows the search */
-    float w = opt->weight > 0.0f ? (opt->weight < 1.0f ? 1.0f : opt->weight) : MM_ROUTE_WEIGHT;
-    r->kh = (float)(unit_min * 0.98 * 3.6 / vmax * w);
+    float wgt = opt->weight > 0.0f ? (opt->weight < 1.0f ? 1.0f : opt->weight) : MM_ROUTE_WEIGHT;
+    r->kh = (float)(unit_min * 0.98 * 3.6 / vmax * wgt);
     uint32_t wx, wy;
     int sh = 32 - B;
     mm_lonlat_to_world(lon0, lat0, &wx, &wy);
@@ -1011,7 +1286,7 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
         double min_far = 3000.0 / unit_m;
         float dx = (float)(r->gx - r->sx), dy = (float)(r->gy - r->sy);
         double air = sqrt((double)dx * dx + (double)dy * dy);
-        int was_limit = 0;
+        int narrowed = 0;                     /* the hierarchy was reduced to save memory */
         for (int attempt = 0; attempt < 8; attempt++) {
             out->attempts++;
             r->near2 = (float)(near_u * near_u);
@@ -1022,16 +1297,18 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
             fprintf(stderr, "attempt %d: e %d near %.0f mid %.0f far %.0f nodes %u/%u expanded %u\n", attempt, e,
                     near_u * unit_m, mid_u * unit_m, far_u * unit_m, r->n, r->cap, r->expanded);
 #endif
-            if (e == MM_E_NOROUTE && !was_limit && far_u < air) {
+            if (e == MM_E_NOROUTE && !narrowed && far_u < air) {
                 near_u *= 3.0;                /* hierarchy too strict here: more roads */
                 mid_u *= 3.0;
                 far_u *= 3.0;
                 continue;
             }
             if (e == MM_E_LIMIT) {
-                was_limit = 1;
-                if (lend && lend < lend_max) {
-                    lend = lend * 2 < lend_max ? lend * 2 : lend_max;   /* more memory first */
+                if (lend < lend_max) {
+                    /* more memory first. This is the normal way to grow from the small first
+                     * loan and does not narrow the search: a later "no route" may still
+                     * widen the hierarchy above */
+                    lend = lend * 2 < lend_max ? lend * 2 : lend_max;
                     mm_cache_return(cache);
                     void *w = mm_cache_lend(cache, lend);
                     if (!w || set_work(r, w, lend))
@@ -1041,6 +1318,7 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                 if (far_u > min_far) {
                     /* out of memory: major roads only from closer to start and goal on;
                      * the all-roads area around them stays */
+                    narrowed = 1;
                     far_u = far_u * 0.5 > min_far ? far_u * 0.5 : min_far;
                     if (mid_u > far_u)
                         mid_u = far_u;
@@ -1051,16 +1329,17 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
             }
             break;
         }
-        if (e == MM_E_NOROUTE && was_limit)
+        if (e == MM_E_NOROUTE && narrowed)
             e = MM_E_LIMIT;                   /* the limits made it fail, not the roads */
     }
     out->nodes = r->n;
     out->node_cap = r->cap;
     out->work_bytes = r->work_bytes;
     out->expanded = r->expanded;
+    out->passed = r->passed;
     if (!e) {
         out->time_s = r->node[GOAL].f;
-        e = build_geometry(r, out);
+        e = store_route(r, out);
         if (!e) {
             double L = 0;
             for (uint32_t i = 1; i < out->n; i++) {
@@ -1069,13 +1348,16 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                 L += elem_len(&el);
             }
             out->length_m = (float)(L * unit_m);
-        } else {
-            out->n = 0;
         }
     }
     out->tile_visits = r->tile_visits;
-    if (lend)
+    cache->bulk = bulk0;
+    if (e) {                                  /* no route: the cache gets everything back */
         mm_cache_return(cache);
+        out->pt = NULL;
+        out->n = 0;
+        out->time_s = 0.0f;
+    }
     return e;
 }
 

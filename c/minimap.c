@@ -68,6 +68,10 @@ static void br_init(br_t *b, const mm_map *m, uint32_t start, uint32_t end)
     b->win_off = 0;
     b->win_len = 0;
     b->err = 0;
+    if (end > m->h.file_size || start > end) {   /* corrupt offsets: read nothing */
+        b->pos = b->end = 0;
+        b->err = 1;
+    }
 }
 
 static void br_refill(br_t *b)
@@ -248,6 +252,33 @@ int mm_open(mm_map *m, const mm_io *io)
             if (rd(m, H->off_extensions + 4 + 12 * i, ent, 12))
                 return MM_E_IO;
             uint32_t base = le32(ent + 4);
+            if (!memcmp(ent, "ADDR", 4)) {
+                uint8_t ah[14];
+                if (rd(m, base, ah, 14))
+                    return MM_E_IO;
+                m->adr_pos_shift = ah[0];
+                m->adr_pc_bits = ah[1];
+                memcpy(m->adr_k, ah + 2, 10);
+                m->adr_n_postcodes = (uint16_t)(ah[12] | (ah[13] << 8));
+                m->adr_postcodes = base + 14;
+                uint32_t p = m->adr_postcodes;        /* skip the postcode table */
+                for (uint32_t k = 0; k < m->adr_n_postcodes; k++) {
+                    uint8_t len;
+                    if (rd_u8(m, p, &len))
+                        return MM_E_IO;
+                    p += 1u + len;
+                }
+                p += (4u - ((p - base) & 3u)) & 3u;
+                uint8_t o[12];
+                if (rd(m, p, o, 12))
+                    return MM_E_IO;
+                uint32_t ti = base + le32(o);
+                m->adr_search = base + le32(o + 4);
+                m->adr_blobs = base + le32(o + 8);
+                m->adr_bitmap = ti + 4;
+                m->adr_rank = m->adr_bitmap + nb + ((4u - ((4 + nb) & 3u)) & 3u);
+                m->adr_offsets = m->adr_rank + 4 * ((nb + 63) / 64);
+            }
             if (!memcmp(ent, "PLAC", 4)) {
                 uint8_t ph[16];
                 if (rd(m, base, ph, 16))
@@ -641,6 +672,464 @@ int mm_find_places(mm_map *m, const char *name, mm_place *out, int max)
     return f.n;
 }
 
+/* ================================================================ house numbers */
+
+int mm_has_addresses(const mm_map *m)
+{
+    return m->adr_blobs != 0;
+}
+
+int mm_postcode(mm_map *m, uint16_t index, char *out, size_t cap)
+{
+    if (!cap)
+        return MM_E_LIMIT;
+    out[0] = 0;
+    if (!m->adr_blobs || index >= m->adr_n_postcodes)
+        return MM_E_FORMAT;
+    uint32_t p = m->adr_postcodes;
+    uint8_t len = 0;
+    for (uint32_t k = 0;; k++) {
+        if (rd_u8(m, p, &len))
+            return MM_E_IO;
+        if (k == index)
+            break;
+        p += 1u + len;
+    }
+    size_t n = len < cap - 1 ? len : cap - 1;
+    if (n && rd(m, p + 1, (uint8_t *)out, (uint32_t)n))
+        return MM_E_IO;
+    out[n] = 0;
+    return (int)n;
+}
+
+/* one road piece of the tile while its ranges are placed */
+typedef struct {
+    mm_map *m;
+    br_t b;                    /* address blob bitstream */
+    uint32_t left;             /* ranges not read yet */
+    uint32_t piece;            /* piece index of the pending range (UINT32_MAX = none) */
+    uint32_t prev_piece;
+    uint16_t pc;               /* postcode of the previous record */
+    int err;
+    void (*cb)(void *user, const mm_address *a);
+    void *user;
+    /* the piece's chord polyline, relative to its start */
+    int32_t sx, sy;
+    uint32_t name;
+    uint8_t cls;
+    int n;
+    float px[MM_ADDR_POLY], py[MM_ADDR_POLY], cum[MM_ADDR_POLY], ps[MM_ADDR_POLY];
+    /* only numbers that can lie in 'view' are wanted (NULL = all): a piece whose box,
+     * arc bulges included, misses it has its ranges read past without placing them */
+    const mm_rect *view;
+    int32_t bx0, by0, bx1, by1;
+    /* pending range header */
+    uint8_t side, kind;
+    uint32_t first, last, step;
+    int32_t s0, s1;
+} addrctx;
+
+/* postcode field: bit 1 = same as the previous record, else the index */
+static uint16_t addr_postcode(addrctx *a)
+{
+    if (!br_bit(&a->b))
+        a->pc = (uint16_t)br_bits(&a->b, a->m->adr_pc_bits);
+    return a->pc;
+}
+
+/* read the next range header (up to its postcode); sets a->piece */
+static void addr_next_range(addrctx *a)
+{
+    mm_map *m = a->m;
+    if (!a->left) {
+        a->piece = UINT32_MAX;
+        return;
+    }
+    a->left--;
+    a->prev_piece += br_eg(&a->b, m->adr_k[0]);
+    a->piece = a->prev_piece;
+    a->side = (uint8_t)br_bit(&a->b);
+    a->kind = (uint8_t)br_bits(&a->b, 2);
+    a->first = br_eg(&a->b, m->adr_k[1]);
+    a->s0 = (int32_t)br_eg(&a->b, m->adr_k[2]);
+    if (a->kind == 0) {
+        a->step = 0;
+        a->last = a->first;
+        a->s1 = a->s0;
+    } else {
+        a->step = a->kind == 1 ? 2 : 1;
+        a->last = a->first + a->step * (br_eg(&a->b, m->adr_k[3]) + 1);
+        a->s1 = a->s0 + br_seg(&a->b, m->adr_k[4]);
+    }
+    if (a->kind == 3)
+        a->err = MM_E_FORMAT;
+}
+
+/* position at distance s (grid units) along the chord polyline, moved onto the arc of
+ * that element (as drawn), with the road direction there */
+static void addr_place(const addrctx *a, float s, mm_address *out)
+{
+    int i = 1;
+    if (s < 0.0f)
+        s = 0.0f;
+    while (i < a->n - 1 && s > a->cum[i])
+        i++;
+    float seg = a->cum[i] - a->cum[i - 1];
+    float t = seg == 0.0f ? 0.0f : (s - a->cum[i - 1]) / seg;
+    if (t > 1.0f)
+        t = 1.0f;
+    float dx = a->px[i] - a->px[i - 1], dy = a->py[i] - a->py[i - 1];
+    float L = sqrtf(dx * dx + dy * dy);
+    if (L == 0.0f)
+        L = 1.0f;
+    /* the arc's offset from its chord, as a parabola: 4 s t (1 - t) along n = (-e.y, e.x) */
+    float nx = -dy / L, ny = dx / L, sg = a->ps[i];
+    float off = 4.0f * sg * t * (1.0f - t), slope = 4.0f * sg * (1.0f - 2.0f * t) / L;
+    out->x = a->sx + (int32_t)lroundf(a->px[i - 1] + t * dx + nx * off);
+    out->y = a->sy + (int32_t)lroundf(a->py[i - 1] + t * dy + ny * off);
+    float tx = dx / L + nx * slope, ty = dy / L + ny * slope, tl = sqrtf(tx * tx + ty * ty);
+    out->dir_x = tx / tl;
+    out->dir_y = ty / tl;
+}
+
+static void number_text(char *out, uint32_t n, char letter)
+{
+    char tmp[12];
+    int k = 0;
+    do {
+        tmp[k++] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n && k < 11);
+    int j = 0;
+    while (k && j < MM_ADDR_TEXT - 2)
+        out[j++] = tmp[--k];
+    if (letter)
+        out[j++] = letter;
+    out[j] = 0;
+}
+
+/* all numbers of the pending range on the current piece; emit = 0 only reads past them */
+static void addr_emit_range(addrctx *a, int emit)
+{
+    mm_map *m = a->m;
+    mm_address ad;
+    ad.name = a->name;
+    ad.cls = a->cls;
+    ad.side = (int8_t)a->side;
+    ad.postcode = addr_postcode(a);
+    float unit = (float)(1u << m->adr_pos_shift);
+    float s0 = (float)a->s0 * unit, s1 = (float)a->s1 * unit;
+    uint32_t span = a->last - a->first;
+    emit = emit && a->n >= 2;
+    if (emit) {
+        for (uint32_t n = a->first; n <= a->last; n += (a->step ? a->step : 1)) {
+            float s = span ? s0 + (float)(n - a->first) * (s1 - s0) / (float)span : s0;
+            addr_place(a, s, &ad);
+            number_text(ad.number, n, 0);
+            a->cb(a->user, &ad);
+            if (!a->step)
+                break;
+        }
+    }
+    /* letter numbers (12a) at the position of their base */
+    uint32_t cnt = br_eg(&a->b, m->adr_k[8]), off = 0;
+    for (uint32_t k = 0; k < cnt && !a->b.err; k++) {
+        off += br_eg(&a->b, m->adr_k[9]);
+        char letter = br_bit(&a->b) ? (char)br_bits(&a->b, 8) : (char)('a' + br_bits(&a->b, 5));
+        uint32_t base = a->first + off * (a->step ? a->step : 1);
+        if (emit) {
+            float s = span ? s0 + (float)(base - a->first) * (s1 - s0) / (float)span : s0;
+            addr_place(a, s, &ad);
+            number_text(ad.number, base, letter);
+            a->cb(a->user, &ad);
+        }
+    }
+}
+
+static int ad_piece(void *user, const mm_piece *p)
+{
+    addrctx *a = (addrctx *)user;
+    /* ranges of pieces the cache did not deliver (outside the view) */
+    while (a->view && a->piece < p->index && !a->b.err) {
+        addr_emit_range(a, 0);
+        addr_next_range(a);
+    }
+    if (p->index < a->piece)
+        return 1;                             /* no ranges on this piece: skip its elements */
+    a->sx = a->bx0 = a->bx1 = p->sx;
+    a->sy = a->by0 = a->by1 = p->sy;
+    a->name = p->name;
+    a->cls = p->cls;
+    a->n = 1;
+    a->px[0] = a->py[0] = a->cum[0] = a->ps[0] = 0.0f;
+    return 0;
+}
+
+static void ad_box(addrctx *a, int32_t x, int32_t y, int32_t pad)
+{
+    if (x - pad < a->bx0) a->bx0 = x - pad;
+    if (x + pad > a->bx1) a->bx1 = x + pad;
+    if (y - pad < a->by0) a->by0 = y - pad;
+    if (y + pad > a->by1) a->by1 = y + pad;
+}
+
+static void ad_element(void *user, const mm_piece *p, const mm_element *e)
+{
+    addrctx *a = (addrctx *)user;
+    (void)p;
+    if (a->n >= MM_ADDR_POLY) {
+        a->err = MM_E_LIMIT;                  /* longer piece than MM_ADDR_POLY: rest ignored */
+        return;
+    }
+    float x = (float)(e->x1 - a->sx), y = (float)(e->y1 - a->sy);
+    float dx = x - a->px[a->n - 1], dy = y - a->py[a->n - 1];
+    a->px[a->n] = x;
+    a->py[a->n] = y;
+    a->ps[a->n] = e->s;
+    a->cum[a->n] = a->cum[a->n - 1] + sqrtf(dx * dx + dy * dy);
+    a->n++;
+    if (a->view) {
+        int32_t pad = (int32_t)ceilf(fabsf(e->s));    /* an arc stays within |s| of its chord */
+        ad_box(a, e->x0, e->y0, pad);
+        ad_box(a, e->x1, e->y1, pad);
+    }
+}
+
+static void ad_piece_end(void *user, const mm_piece *p)
+{
+    addrctx *a = (addrctx *)user;
+    const mm_rect *v = a->view;
+    int emit = !v || !(a->bx1 < v->x0 || a->bx0 > v->x1 || a->by1 < v->y0 || a->by0 > v->y1);
+    while (a->piece == p->index && !a->b.err) {
+        addr_emit_range(a, emit);
+        addr_next_range(a);
+    }
+}
+
+static int addr_blob(mm_map *m, int32_t tx, int32_t ty, br_t *b)
+{
+    if (!m->adr_blobs)
+        return MM_E_NOTILE;
+    uint32_t k;
+    int e = index_rank(m, m->adr_bitmap, m->adr_rank, tx, ty, &k);
+    if (e)
+        return e;
+    uint8_t o[8];
+    if (rd(m, m->adr_offsets + 4 * k, o, 8))
+        return MM_E_IO;
+    br_init(b, m, m->adr_blobs + le32(o), m->adr_blobs + le32(o + 4));
+    return MM_OK;
+}
+
+/* the house numbers of a tile. With 'view' (file units) only those that can lie inside it
+ * are placed and reported: at least all of them, possibly a few more from pieces that only
+ * come close. The rest of the tile's records is still read, but costs no arithmetic. */
+static int addresses_in_tile(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, const mm_rect *view,
+                             void (*cb)(void *user, const mm_address *a), void *user)
+{
+    addrctx a;
+    memset(&a, 0, sizeof a);
+    int e = addr_blob(m, tx, ty, &a.b);
+    if (e)
+        return e;
+    a.m = m;
+    a.cb = cb;
+    a.user = user;
+    a.view = view;
+    uint32_t nr = br_varint(&a.b), np = br_varint(&a.b);
+    a.left = nr;
+    addr_next_range(&a);
+    if (nr) {
+        mm_tile_cb tcb = {ad_piece, ad_element, ad_piece_end, &a};
+        e = c ? mm_tile_visit(m, c, tx, ty, 255, view, &tcb) : mm_tile_decode(m, tx, ty, 255, &tcb);
+        if (e)
+            return e;
+        if (view) {
+            /* the cache left out the pieces beyond the view: read past their ranges */
+            while (a.piece != UINT32_MAX && !a.b.err) {
+                addr_emit_range(&a, 0);
+                addr_next_range(&a);
+            }
+        } else if (a.piece != UINT32_MAX) {
+            return MM_E_FORMAT;               /* a range refers to a piece the tile lacks */
+        }
+    }
+    /* individual points */
+    int shift = m->h.coord_bits - m->h.tile_level;
+    mm_address ad;
+    ad.x = tx << shift;
+    ad.y = ty << shift;
+    ad.side = -1;
+    ad.cls = 255;
+    ad.dir_x = ad.dir_y = 0.0f;
+    for (uint32_t i = 0; i < np && !a.b.err; i++) {
+        ad.x += br_seg(&a.b, m->adr_k[5]);
+        ad.y += br_seg(&a.b, m->adr_k[5]);
+        ad.name = br_bit(&a.b) ? br_bits(&a.b, m->h.name_index_bits) : MM_NO_NAME;
+        ad.postcode = addr_postcode(&a);
+        uint32_t len = br_eg(&a.b, 2), j = 0;
+        for (uint32_t k = 0; k < len && !a.b.err; k++) {
+            uint32_t ch = br_bits(&a.b, 8);
+            if (j < MM_ADDR_TEXT - 1)
+                ad.number[j++] = (char)ch;
+        }
+        ad.number[j] = 0;
+        int wanted = !view || (ad.x >= view->x0 && ad.x <= view->x1 && ad.y >= view->y0 && ad.y <= view->y1);
+        if (wanted && !a.b.err)
+            cb(user, &ad);
+    }
+    if (a.b.err)
+        return MM_E_FORMAT;
+    return a.err;
+}
+
+int mm_addresses_in_tile(mm_map *m, mm_cache *c, int32_t tx, int32_t ty,
+                         void (*cb)(void *user, const mm_address *a), void *user)
+{
+    return addresses_in_tile(m, c, tx, ty, NULL, cb, user);
+}
+
+/* house numbers compare without spaces and ASCII case: "6 A" = "6a" */
+static int number_equal(const char *a, const char *b)
+{
+    for (;;) {
+        while (*a == ' ')
+            a++;
+        while (*b == ' ')
+            b++;
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z')
+            x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z')
+            y = (char)(y - 'A' + 'a');
+        if (x != y)
+            return 0;
+        if (!x)
+            return 1;
+        a++;
+        b++;
+    }
+}
+
+typedef struct {
+    uint32_t label;
+    const char *number;
+    int pc;                    /* postcode index to match, -1 = any */
+    void (*cb)(void *user, const mm_address *a);
+    void *user;
+    int n;
+} afind;
+
+static void afind_cb(void *user, const mm_address *ad)
+{
+    afind *f = (afind *)user;
+    if (ad->name != f->label || (f->pc >= 0 && ad->postcode != f->pc))
+        return;
+    if (f->number && !number_equal(ad->number, f->number))
+        return;
+    f->n++;
+    f->cb(f->user, ad);
+}
+
+typedef struct {
+    mm_address *out;
+    int max, n;
+} acollect;
+
+static void acollect_cb(void *user, const mm_address *ad)
+{
+    acollect *c = (acollect *)user;
+    if (c->n < c->max)
+        c->out[c->n] = *ad;
+    c->n++;
+}
+
+/* house numbers of label li in every tile the street search index (6.4) lists for it */
+static int search_label(mm_map *m, mm_cache *c, uint32_t li, afind *f)
+{
+    uint32_t nblocks;
+    if (rd_u32(m, m->adr_search, &nblocks))
+        return MM_E_IO;
+    uint32_t b = li / 16;
+    if (b >= nblocks)
+        return 0;
+    uint8_t o[8];
+    if (rd(m, m->adr_search + 4 + 4 * b, o, 8))
+        return MM_E_IO;
+    uint32_t base = m->adr_search + 4 + 4 * (nblocks + 1);
+    br_t br;
+    br_init(&br, m, base + le32(o), base + le32(o + 4));
+    for (uint32_t l = b * 16; l <= li && !br.err; l++) {
+        uint32_t cnt = br_eg(&br, m->adr_k[6]);
+        int32_t prev = -1;
+        for (uint32_t k = 0; k < cnt && !br.err; k++) {
+            prev += (int32_t)br_eg(&br, m->adr_k[7]) + 1;
+            if (l != li)
+                continue;
+            uint32_t cell = (uint32_t)prev;
+            int e = mm_addresses_in_tile(m, c, (int32_t)(m->h.tile_x0 + cell % m->h.tiles_w),
+                                         (int32_t)(m->h.tile_y0 + cell / m->h.tiles_w), afind_cb, f);
+            if (e && e != MM_E_NOTILE && e != MM_E_LIMIT)
+                return e;
+        }
+    }
+    return br.err ? MM_E_FORMAT : MM_OK;
+}
+
+int mm_find_address(mm_map *m, mm_cache *c, const char *street, const char *number,
+                    const char *postcode, mm_address *out, int max)
+{
+    acollect col = {out, max, 0};
+    int e = mm_search_address(m, c, street, number, postcode, acollect_cb, &col);
+    return e < 0 ? e : col.n;
+}
+
+int mm_search_address(mm_map *m, mm_cache *c, const char *street, const char *number,
+                      const char *postcode, void (*cb)(void *user, const mm_address *a), void *user)
+{
+    if (!m->adr_blobs || !street || !street[0])
+        return 0;
+    afind f = {0, number && number[0] ? number : NULL, -1, cb, user, 0};
+    if (postcode && postcode[0]) {            /* postcode text -> index */
+        char buf[32];
+        for (uint16_t k = 0; k < m->adr_n_postcodes; k++) {
+            if (mm_postcode(m, k, buf, sizeof buf) >= 0 && !strcmp(buf, postcode)) {
+                f.pc = k;
+                break;
+            }
+        }
+        if (f.pc < 0)
+            return 0;
+    }
+    /* labels "street" and "street\x1fref": first the block where they would start */
+    char buf[MM_NAME_MAX];
+    size_t sl = strlen(street);
+    uint32_t lo = 0, hi = m->n_blocks;
+    while (hi - lo > 1) {
+        uint32_t mid = (lo + hi) / 2;
+        if (mm_name(m, mid * m->block_size, buf, sizeof buf) < 0)
+            return MM_E_FORMAT;
+        if (strcmp(buf, street) < 0)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    for (uint32_t i = lo * m->block_size; i < m->h.n_names; i++) {
+        if (mm_name(m, i, buf, sizeof buf) < 0)
+            return MM_E_FORMAT;
+        int c0 = strncmp(buf, street, sl);
+        if (c0 > 0)
+            break;
+        if (c0 < 0 || (buf[sl] != 0 && buf[sl] != 0x1f))
+            continue;
+        f.label = i;
+        int e = search_label(m, c, i, &f);
+        if (e)
+            return e;
+    }
+    return f.n;
+}
+
 /* ================================================================ tile decoding */
 
 int mm_tile_decode(mm_map *m, int32_t tx, int32_t ty, int max_class, const mm_tile_cb *cb)
@@ -772,15 +1261,105 @@ void mm_cache_init(mm_cache *c, void *buf, uint32_t size)
     uintptr_t p = (uintptr_t)buf, a = (p + 3u) & ~(uintptr_t)3u;   /* 4-byte alignment */
     c->buf = (uint8_t *)a;
     c->size = size > (uint32_t)(a - p) ? size - (uint32_t)(a - p) : 0;
+    c->size &= ~3u;                           /* so that loans, taken from its end, are aligned */
 }
 
 void mm_cache_clear(mm_cache *c)
 {
     c->n = 0;
     c->used = 0;
+    memset(c->slot, 0, sizeof c->slot);
 }
 
-static void cache_evict_lru(mm_cache *c);
+/* ---- the table of cached tiles: found through a small hash table (open addressing; at
+ * most half full, so a lookup is one or two probes whether the tile is there or not) */
+static uint32_t cache_hash(int32_t tx, int32_t ty, int kind)
+{
+    uint32_t h = (uint32_t)tx * 0x9E3779B1u + (uint32_t)ty * 0x85EBCA6Bu + (uint32_t)kind;
+    return (h ^ (h >> 15)) & (MM_CACHE_SLOTS - 1);
+}
+
+static int cache_find(const mm_cache *c, const mm_map *m, int32_t tx, int32_t ty, int kind)
+{
+    for (uint32_t i = cache_hash(tx, ty, kind);; i = (i + 1) & (MM_CACHE_SLOTS - 1)) {
+        int k = c->slot[i];
+        if (!k)
+            return -1;
+        const mm_cache_entry *e = &c->e[k - 1];
+        if (e->tx == tx && e->ty == ty && e->kind == kind && e->map == m)
+            return k - 1;
+    }
+}
+
+static void cache_index(mm_cache *c, int k)
+{
+    uint32_t i = cache_hash(c->e[k].tx, c->e[k].ty, c->e[k].kind);
+    while (c->slot[i])
+        i = (i + 1) & (MM_CACHE_SLOTS - 1);
+    c->slot[i] = (uint8_t)(k + 1);
+}
+
+/* remove the entries marked with map == NULL: one pass over the buffer closes all gaps (the
+ * entries are in the order of their data, and stay so), then the hash table is rebuilt */
+static void cache_compact(mm_cache *c)
+{
+    uint32_t used = 0;
+    int n = 0;
+    for (int k = 0; k < c->n; k++) {
+        mm_cache_entry *e = &c->e[k];
+        if (!e->map)
+            continue;
+        if (e->off != used)
+            memmove(c->buf + used, c->buf + e->off, e->len);
+        e->off = used;
+        used += e->len;
+        c->e[n++] = *e;
+    }
+    c->n = (uint16_t)n;
+    c->used = used;
+    memset(c->slot, 0, sizeof c->slot);
+    for (int k = 0; k < n; k++)
+        cache_index(c, k);
+}
+
+static void cache_remove(mm_cache *c, int i)
+{
+    c->e[i].map = NULL;
+    cache_compact(c);
+}
+
+/* drop least recently used tiles until at most 'limit' bytes and 'keep' tiles are left */
+static void cache_shrink(mm_cache *c, uint32_t limit, int keep)
+{
+    uint32_t used = c->used;
+    int live = c->n;
+    if (used <= limit && live <= keep)
+        return;
+    while (live && (used > limit || live > keep)) {
+        int lru = -1;
+        for (int k = 0; k < c->n; k++)
+            if (c->e[k].map && (lru < 0 || c->e[k].stamp < c->e[lru].stamp))
+                lru = k;
+        c->e[lru].map = NULL;
+        used -= c->e[lru].len;
+        live--;
+    }
+    cache_compact(c);
+}
+
+/* room for one more tile of 'need' bytes (need <= c->size) */
+static void cache_make_room(mm_cache *c, uint32_t need)
+{
+    uint32_t limit = c->size - need;
+    int keep = MM_CACHE_TILES - 1;
+    if (c->used <= limit && c->n <= keep)
+        return;
+    if (c->bulk) {                            /* see mm_cache.bulk */
+        limit = limit > c->size / 8 ? limit - c->size / 8 : 0;
+        keep -= MM_CACHE_TILES / 8;
+    }
+    cache_shrink(c, limit, keep);
+}
 
 void *mm_cache_lend(mm_cache *c, uint32_t bytes)
 {
@@ -789,8 +1368,18 @@ void *mm_cache_lend(mm_cache *c, uint32_t bytes)
         return NULL;
     c->size -= bytes;
     c->lent = bytes;
-    while (c->n && c->used > c->size)
-        cache_evict_lru(c);
+    cache_shrink(c, c->size, MM_CACHE_TILES);
+    return c->buf + c->size;
+}
+
+void *mm_cache_relend(mm_cache *c, uint32_t bytes)
+{
+    bytes = (bytes + 3u) & ~3u;
+    if (!c || !c->lent || !bytes || bytes > c->size + c->lent)
+        return NULL;
+    c->size = c->size + c->lent - bytes;
+    c->lent = bytes;
+    cache_shrink(c, c->size, MM_CACHE_TILES);
     return c->buf + c->size;
 }
 
@@ -799,28 +1388,8 @@ void mm_cache_return(mm_cache *c)
     if (c) {
         c->size += c->lent;
         c->lent = 0;
+        c->route = 0;
     }
-}
-
-static void cache_remove(mm_cache *c, int i)
-{
-    mm_cache_entry *e = &c->e[i];
-    uint32_t end = e->off + e->len;
-    memmove(c->buf + e->off, c->buf + end, c->used - end);
-    for (int k = 0; k < c->n; k++)
-        if (c->e[k].off > e->off)
-            c->e[k].off -= e->len;
-    c->used -= e->len;
-    c->e[i] = c->e[--c->n];
-}
-
-static void cache_evict_lru(mm_cache *c)
-{
-    int lru = 0;
-    for (int k = 1; k < c->n; k++)
-        if (c->e[k].stamp < c->e[lru].stamp)
-            lru = k;
-    cache_remove(c, lru);
 }
 
 typedef struct {
@@ -1001,8 +1570,7 @@ static int cache_fill(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cl
 {
     int shift = m->h.coord_bits - m->h.tile_level;
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (c->n == MM_CACHE_TILES)
-            cache_evict_lru(c);
+        cache_make_room(c, 0);                /* a free table entry */
         cfill f = {c->buf + c->used, c->size - c->used, 0, 0, tx << shift, ty << shift, NULL};
         gfill g = {c->buf + c->used, c->size - c->used, 0, 0, tx << shift, ty << shift, NULL, 0.0f};
         mm_tile_cb cb = {fill_piece, fill_element, NULL, &f};
@@ -1027,14 +1595,34 @@ static int cache_fill(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cl
             n->max_class = (int8_t)(max_class > 127 ? 127 : max_class);
             n->kind = (uint8_t)kind;
             c->used += f.need;
+            cache_index(c, c->n);
             return c->n++;
         }
         if (f.need > c->size)
             return MM_E_LIMIT;                /* larger than the whole buffer */
-        while (c->n && c->size - c->used < f.need)
-            cache_evict_lru(c);
+        cache_make_room(c, f.need);           /* now its size is known: decode again */
     }
     return MM_E_LIMIT;
+}
+
+/* the cache entry of a tile, decoded now if it is not there (or has too few classes):
+ * its index, or an mm_err (MM_E_LIMIT: the tile cannot be cached) */
+static int cache_get(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_class, int kind)
+{
+    int i = cache_find(c, m, tx, ty, kind);
+    if (i >= 0) {
+        mm_cache_entry *e = &c->e[i];
+        if (e->max_class >= max_class || e->max_class >= MM_ROAD) {
+            e->stamp = ++c->clock;
+            c->hits++;
+            return i;
+        }
+        cache_remove(c, i);                   /* decoded with fewer classes: decode again */
+    }
+    i = cache_fill(c, m, tx, ty, max_class, kind);
+    if (i >= 0)
+        c->misses++;
+    return i;
 }
 
 static void cache_replay(const mm_cache *c, const mm_cache_entry *ce, int max_class,
@@ -1089,22 +1677,8 @@ int mm_tile_visit(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
 {
     if (!c || !c->buf || !c->size)
         return mm_tile_decode(m, tx, ty, max_class, cb);
-    for (int i = 0; i < c->n; i++) {
-        mm_cache_entry *e = &c->e[i];
-        if (e->map == m && e->tx == tx && e->ty == ty && e->kind == 0) {
-            if (e->max_class >= max_class || e->max_class >= MM_ROAD) {
-                e->stamp = ++c->clock;
-                c->hits++;
-                cache_replay(c, e, max_class, filter, cb);
-                return MM_OK;
-            }
-            cache_remove(c, i);               /* decoded with fewer classes: decode again */
-            break;
-        }
-    }
-    int r = cache_fill(c, m, tx, ty, max_class, 0);
+    int r = cache_get(c, m, tx, ty, max_class, 0);
     if (r >= 0) {
-        c->misses++;
         cache_replay(c, &c->e[r], max_class, filter, cb);
         return MM_OK;
     }
@@ -1168,6 +1742,14 @@ static void graph_replay(const mm_cache *c, const mm_cache_entry *ce, int max_cl
     }
 }
 
+int mm_cache_has_graph(const mm_cache *c, const mm_map *m, int32_t tx, int32_t ty, int max_class)
+{
+    if (!c || !c->buf)
+        return 0;
+    int i = cache_find(c, m, tx, ty, 1);
+    return i >= 0 && (c->e[i].max_class >= max_class || c->e[i].max_class >= MM_ROAD);
+}
+
 int mm_tile_graph(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
                   const mm_rect *filter, const mm_graph_cb *cb)
 {
@@ -1175,22 +1757,8 @@ int mm_tile_graph(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
     mm_tile_cb dcb = {gd_piece, gd_element, NULL, &gd};
     if (!c || !c->buf || !c->size)
         return mm_tile_decode(m, tx, ty, max_class, &dcb);
-    for (int i = 0; i < c->n; i++) {
-        mm_cache_entry *e = &c->e[i];
-        if (e->map == m && e->tx == tx && e->ty == ty && e->kind == 1) {
-            if (e->max_class >= max_class || e->max_class >= MM_ROAD) {
-                e->stamp = ++c->clock;
-                c->hits++;
-                graph_replay(c, e, max_class, filter, cb);
-                return MM_OK;
-            }
-            cache_remove(c, i);
-            break;
-        }
-    }
-    int r = cache_fill(c, m, tx, ty, max_class, 1);
+    int r = cache_get(c, m, tx, ty, max_class, 1);
     if (r >= 0) {
-        c->misses++;
         graph_replay(c, &c->e[r], max_class, filter, cb);
         return MM_OK;
     }
@@ -1255,6 +1823,9 @@ static const uint8_t group_lo[] = {10, 5, 4, 3, 2, 1, 0};
 static const uint8_t group_hi[] = {14, 9, 4, 3, 2, 1, 0};
 #define N_GROUPS 7
 
+/* most tiles of one frame that are drawn through the cache */
+#define RENDER_CACHE_TILES (MM_CACHE_TILES < 48 ? MM_CACHE_TILES : 48)
+
 typedef struct {
     mm_map *m;
     const mm_draw *d;
@@ -1267,11 +1838,17 @@ typedef struct {
     int shift;                 /* 32 - coord_bits */
     float wfac, mpp;
     int pass, lo, hi, labels;
-    /* current element state */
-    float lastx, lasty;
+    /* draw passes: screen coordinates as integers in 1/256 pixel, so that a point costs two
+     * integer multiplications and no floating point (most small MCUs have no FPU) */
+    int32_t iscale;            /* sub-pixel units per 2^32 world unit, as iscale / 2^ishift */
+    int ishift;
+    int32_t icx, icy;          /* screen centre */
+    int32_t ixmax, iymax;      /* right and bottom edge, 2 pixels outside the screen */
+    int32_t ix, iy;            /* current point */
     mm_style style;
     int draw;
-    /* label tracking */
+    /* label pass: screen coordinates as floats, the longest straight segment of the piece */
+    float lastx, lasty;
     float best_len, bx0, by0, bx1, by1;
 } rctx;
 
@@ -1281,6 +1858,35 @@ static void screen_of(const rctx *r, int32_t x, int32_t y, float *sx, float *sy)
     int32_t dy = (int32_t)(((uint32_t)y << r->shift) - r->cy);
     *sx = (float)dx * r->scale + r->hw;
     *sy = (float)dy * r->scale + r->hh;
+}
+
+#define SUBPX 256                      /* sub-pixel units per pixel */
+#define SUBPX_SHIFT 8
+#define SUBPX_LIMIT (1 << 29)          /* coordinates are clamped to +-2 million pixels: only
+                                        * points far off the screen, and no road element is
+                                        * long enough to reach the screen from there */
+
+/* pixels -> sub-pixel units, clamped */
+static int32_t to_subpx(float v)
+{
+    v *= (float)SUBPX;
+    if (!(v < (float)SUBPX_LIMIT))            /* (also not a number) */
+        return SUBPX_LIMIT;
+    if (v < -(float)SUBPX_LIMIT)
+        return -SUBPX_LIMIT;
+    return (int32_t)lrintf(v);
+}
+
+/* screen_of in sub-pixel units */
+static void screen_subpx(const rctx *r, int32_t x, int32_t y, int32_t *sx, int32_t *sy)
+{
+    int32_t dx = (int32_t)(((uint32_t)x << r->shift) - r->cx);
+    int32_t dy = (int32_t)(((uint32_t)y << r->shift) - r->cy);
+    int64_t half = (int64_t)1 << (r->ishift - 1);
+    int64_t px = (((int64_t)dx * r->iscale + half) >> r->ishift) + r->icx;
+    int64_t py = (((int64_t)dy * r->iscale + half) >> r->ishift) + r->icy;
+    *sx = px < -SUBPX_LIMIT ? -SUBPX_LIMIT : (px > SUBPX_LIMIT ? SUBPX_LIMIT : (int32_t)px);
+    *sy = py < -SUBPX_LIMIT ? -SUBPX_LIMIT : (py > SUBPX_LIMIT ? SUBPX_LIMIT : (int32_t)py);
 }
 
 static int clip(float *x0, float *y0, float *x1, float *y1, float xmax, float ymax)
@@ -1311,37 +1917,57 @@ static int clip(float *x0, float *y0, float *x1, float *y1, float xmax, float ym
     return 1;
 }
 
-static void seg_to(rctx *r, float x, float y)
+/* label pass: the next point of the piece; remembers its longest straight segment */
+static void label_to(rctx *r, float x, float y)
 {
-    float x0 = r->lastx, y0 = r->lasty, x1 = x, y1 = y;
+    float x0 = r->lastx, y0 = r->lasty;
     r->lastx = x;
     r->lasty = y;
-    if (r->labels) {
-        float L = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
-        if (L > r->best_len) {
-            r->best_len = L;
-            r->bx0 = x0; r->by0 = y0; r->bx1 = x1; r->by1 = y1;
-        }
-        return;
+    float L = (x - x0) * (x - x0) + (y - y0) * (y - y0);
+    if (L > r->best_len) {
+        r->best_len = L;
+        r->bx0 = x0; r->by0 = y0; r->bx1 = x; r->by1 = y;
     }
+}
+
+/* draw pass: a line from the current point to (x, y), sub-pixel units */
+static void draw_to(rctx *r, int32_t x, int32_t y)
+{
+    int32_t x0 = r->ix, y0 = r->iy, lo = -2 * SUBPX, xmax = r->ixmax, ymax = r->iymax;
+    r->ix = x;
+    r->iy = y;
     if (!r->draw)
         return;
-    if (clip(&x0, &y0, &x1, &y1, 2.0f * r->hw, 2.0f * r->hh)) {
-        r->d->line(r->d->user, (int16_t)lrintf(x0), (int16_t)lrintf(y0), (int16_t)lrintf(x1),
-                   (int16_t)lrintf(y1), &r->style);
-        r->st->lines++;
+    if ((x0 < lo && x < lo) || (x0 > xmax && x > xmax) || (y0 < lo && y < lo) || (y0 > ymax && y > ymax))
+        return;                               /* both ends beyond the same edge */
+    if (x0 < lo || x < lo || x0 > xmax || x > xmax || y0 < lo || y < lo || y0 > ymax || y > ymax) {
+        /* crosses an edge of the screen (few segments do): cut it there */
+        float fx0 = (float)x0 / SUBPX, fy0 = (float)y0 / SUBPX, fx1 = (float)x / SUBPX, fy1 = (float)y / SUBPX;
+        if (!clip(&fx0, &fy0, &fx1, &fy1, 2.0f * r->hw, 2.0f * r->hh))
+            return;
+        r->d->line(r->d->user, (int16_t)lrintf(fx0), (int16_t)lrintf(fy0), (int16_t)lrintf(fx1),
+                   (int16_t)lrintf(fy1), &r->style);
+    } else {
+        r->d->line(r->d->user, (int16_t)((x0 + SUBPX / 2) >> SUBPX_SHIFT), (int16_t)((y0 + SUBPX / 2) >> SUBPX_SHIFT),
+                   (int16_t)((x + SUBPX / 2) >> SUBPX_SHIFT), (int16_t)((y + SUBPX / 2) >> SUBPX_SHIFT), &r->style);
     }
+    r->st->lines++;
 }
 
 typedef struct {
     rctx *r;
-    float ox, oy;              /* screen position of the arc start */
+    float ox, oy;              /* screen position of the arc start, pixels */
 } arcpt;
 
 static void arc_point(void *user, float x, float y)
 {
     arcpt *a = (arcpt *)user;
-    seg_to(a->r, a->ox + x * a->r->fscale, a->oy + y * a->r->fscale);
+    rctx *r = a->r;
+    float sx = a->ox + x * r->fscale, sy = a->oy + y * r->fscale;
+    if (r->labels)
+        label_to(r, sx, sy);
+    else
+        draw_to(r, to_subpx(sx), to_subpx(sy));
 }
 
 static int r_piece(void *user, const mm_piece *p)
@@ -1372,7 +1998,10 @@ static int r_piece(void *user, const mm_piece *p)
             return 1;
         r->st->pieces++;
     }
-    screen_of(r, p->sx, p->sy, &r->lastx, &r->lasty);
+    if (r->labels)
+        screen_of(r, p->sx, p->sy, &r->lastx, &r->lasty);
+    else
+        screen_subpx(r, p->sx, p->sy, &r->ix, &r->iy);
     return 0;
 }
 
@@ -1380,17 +2009,19 @@ static void r_element(void *user, const mm_piece *p, const mm_element *e)
 {
     rctx *r = (rctx *)user;
     (void)p;
-    if (e->s == 0.0f) {
-        float x, y;
-        screen_of(r, e->x1, e->y1, &x, &y);
-        seg_to(r, x, y);
-    } else {
+    /* An arc stays within its chord's box grown by |s|: arcs that cannot reach the screen
+     * are skipped (labels need the true geometry only for visible roads too). */
+    if (r->labels) {
+        if (e->s == 0.0f) {
+            float x, y;
+            screen_of(r, e->x1, e->y1, &x, &y);
+            label_to(r, x, y);
+            return;
+        }
         arcpt a = {r, 0, 0};
         float qx, qy;
         screen_of(r, e->x0, e->y0, &a.ox, &a.oy);
         screen_of(r, e->x1, e->y1, &qx, &qy);
-        /* an arc stays within its chord's box grown by |s|: skip arcs that cannot reach the
-         * screen (labels need the true geometry only for visible roads too) */
         float pad = fabsf(e->s) * r->fscale + 4.0f;
         if ((a.ox < qx ? qx : a.ox) + pad < 0.0f || (a.ox < qx ? a.ox : qx) - pad > 2.0f * r->hw ||
             (a.oy < qy ? qy : a.oy) + pad < 0.0f || (a.oy < qy ? a.oy : qy) - pad > 2.0f * r->hh) {
@@ -1400,7 +2031,24 @@ static void r_element(void *user, const mm_piece *p, const mm_element *e)
         }
         mm_arc_flatten((float)(e->x1 - e->x0), (float)(e->y1 - e->y0), e->s, 0.5f / r->fscale,
                        arc_point, &a);
+        return;
     }
+    int32_t x, y;
+    screen_subpx(r, e->x1, e->y1, &x, &y);
+    if (e->s == 0.0f) {
+        draw_to(r, x, y);
+        return;
+    }
+    int32_t pad = to_subpx(fabsf(e->s) * r->fscale + 4.0f);
+    if ((r->ix < x ? x : r->ix) + pad < 0 || (r->ix < x ? r->ix : x) - pad > 2 * r->icx ||
+        (r->iy < y ? y : r->iy) + pad < 0 || (r->iy < y ? r->iy : y) - pad > 2 * r->icy) {
+        r->ix = x;
+        r->iy = y;
+        return;
+    }
+    /* flattened in floating point, from the current point; each point goes through draw_to */
+    arcpt a = {r, (float)r->ix / SUBPX, (float)r->iy / SUBPX};
+    mm_arc_flatten((float)(e->x1 - e->x0), (float)(e->y1 - e->y0), e->s, 0.5f / r->fscale, arc_point, &a);
 }
 
 static int boxes_overlap(const int16_t *a, const int16_t *b)
@@ -1416,6 +2064,20 @@ static void r_piece_end(void *user, const mm_piece *p)
     mm_render_mem *mem = r->mem;
     if (mem->n >= MM_MAX_LABELS)
         return;
+    /* the tests that need no text first: decoding a name costs far more than all of them,
+     * and most pieces fail one (off screen, too short for any label, name already shown) */
+    float cw = r->d->char_w ? r->d->char_w : 6, ch = r->d->char_h ? r->d->char_h : 10;
+    float seg = sqrtf(r->best_len);
+    if (seg < cw + 8.0f)
+        return;                               /* shorter than a label of one character */
+    float mx = 0.5f * (r->bx0 + r->bx1), my = 0.5f * (r->by0 + r->by1);
+    if (mx < 0 || my < 0 || mx > 2 * r->hw || my > 2 * r->hh)
+        return;
+    for (int i = 0; i < mem->n; i++) {
+        float ddx = mem->pos[i][0] - mx, ddy = mem->pos[i][1] - my;
+        if (mem->name[i] == p->name && ddx * ddx + ddy * ddy < 260.0f * 260.0f)
+            return;
+    }
     char name[MM_NAME_MAX];
     int n = mm_name(r->m, (uint32_t)p->name, name, sizeof(name));
     if (n <= 0)
@@ -1429,18 +2091,9 @@ static void r_piece_end(void *user, const mm_piece *p)
     int chars = 0;
     for (const char *c = text; *c; c++)
         chars += ((*c & 0xc0) != 0x80);       /* count UTF-8 characters */
-    float cw = r->d->char_w ? r->d->char_w : 6, ch = r->d->char_h ? r->d->char_h : 10;
-    float tw = (float)chars * cw + 8.0f, seg = sqrtf(r->best_len);
+    float tw = (float)chars * cw + 8.0f;
     if (chars == 0 || seg < tw)
         return;
-    float mx = 0.5f * (r->bx0 + r->bx1), my = 0.5f * (r->by0 + r->by1);
-    if (mx < 0 || my < 0 || mx > 2 * r->hw || my > 2 * r->hh)
-        return;
-    for (int i = 0; i < mem->n; i++) {
-        float ddx = mem->pos[i][0] - mx, ddy = mem->pos[i][1] - my;
-        if (mem->name[i] == p->name && ddx * ddx + ddy * ddy < 260.0f * 260.0f)
-            return;
-    }
     float ang = atan2f(-(r->by1 - r->by0), r->bx1 - r->bx0) * (float)(180.0 / MM_PI);
     if (ang > 90.0f) ang -= 180.0f;
     else if (ang < -90.0f) ang += 180.0f;
@@ -1547,6 +2200,130 @@ static int render_places(rctx *r, mm_map *const *maps, int n_maps, int64_t wx0, 
     return MM_OK;
 }
 
+/* ---------------------------------------------------------------- house numbers */
+typedef struct {
+    rctx *r;
+    float cw, ch;              /* grid cell size, pixels */
+    int gw, gh;                /* grid cells */
+    float margin;              /* a number further outside the screen than this cannot be drawn */
+} nctx;
+
+static int grid_test_set(nctx *c, float x0, float y0, float x1, float y1, int set)
+{
+    uint8_t *g = c->r->mem->grid;
+    int cx0 = (int)(x0 / c->cw), cx1 = (int)(x1 / c->cw), cy0 = (int)(y0 / c->ch), cy1 = (int)(y1 / c->ch);
+    for (int y = cy0; y <= cy1; y++)
+        for (int x = cx0; x <= cx1; x++) {
+            if (x < 0 || y < 0 || x >= c->gw || y >= c->gh)
+                continue;
+            int k = y * c->gw + x;
+            if (set)
+                g[k >> 3] = (uint8_t)(g[k >> 3] | (1u << (k & 7)));
+            else if (g[k >> 3] & (1u << (k & 7)))
+                return 1;
+        }
+    return 0;
+}
+
+static void r_number(void *user, const mm_address *a)
+{
+    nctx *c = (nctx *)user;
+    rctx *r = c->r;
+    const mm_draw *d = r->d;
+    float sx, sy;
+    screen_of(r, a->x, a->y, &sx, &sy);
+    if (sx < -c->margin || sy < -c->margin || sx > 2.0f * r->hw + c->margin || sy > 2.0f * r->hh + c->margin)
+        return;
+    float ch = d->char_h ? d->char_h : 10, cw = d->char_w ? d->char_w : 6;
+    mm_style st = {MM_NUMBER_CLASS, MM_PASS_FILL, 0};
+    float tw;
+    if (d->text_width) {
+        tw = (float)d->text_width(d->user, a->number, &st);
+    } else {
+        int chars = 0;
+        for (const char *q = a->number; *q; q++)
+            chars += ((*q & 0xc0) != 0x80);
+        tw = (float)chars * cw;
+    }
+    if (a->side >= 0) {
+        /* beside the road as drawn, on its side: half the road width plus how far the
+         * text box reaches in the direction of the road's normal */
+        float w = base_width[a->cls < MM_CLASS_COUNT ? a->cls : MM_ROAD] * r->wfac + 2.0f;
+        float nx = -a->dir_y, ny = a->dir_x, sg = a->side ? 1.0f : -1.0f;
+        float off = 0.5f * w + 0.5f * (fabsf(nx) * tw + fabsf(ny) * ch) + 3.0f;   /* +3: arcs vs chords */
+        sx += nx * off * sg;
+        sy += ny * off * sg;
+    }
+    float x0 = sx - 0.5f * tw, x1 = sx + 0.5f * tw, y0 = sy - 0.5f * ch, y1 = sy + 0.5f * ch;
+    if (x0 < 0 || y0 < 0 || x1 > 2.0f * r->hw || y1 > 2.0f * r->hh)
+        return;
+    int16_t box[4] = {(int16_t)x0, (int16_t)y0, (int16_t)x1, (int16_t)y1};
+    for (int i = 0; i < r->mem->n; i++)
+        if (boxes_overlap(box, r->mem->box[i]))
+            return;                           /* under a place or street name */
+    if (grid_test_set(c, x0, y0, x1, y1, 0))
+        return;
+    grid_test_set(c, x0, y0, x1, y1, 1);
+    d->text(d->user, a->number, (int16_t)lrintf(sx), (int16_t)lrintf(sy), 0.0f, &st);
+    r->st->numbers++;
+}
+
+static int render_numbers(rctx *r, mm_map *const *maps, int n_maps, int64_t wx0, int64_t wy0,
+                          int64_t wx1, int64_t wy1, mm_cache *cache)
+{
+    float cw = r->d->char_w ? r->d->char_w : 6, ch = r->d->char_h ? r->d->char_h : 10;
+    /* overlap grid: about 2 x 1 characters per cell, coarser on screens too large for it */
+    nctx c = {r, 2.0f * cw, ch, 0, 0, 0.0f};
+    float W = 2.0f * r->hw, H = 2.0f * r->hh;
+    /* How far outside the screen can the road point of a visible number lie? Its text box
+     * must be on the screen completely, and the centre of the box is moved sideways from the
+     * road by off = w/2 + (|nx| tw + |ny| ch)/2 + 3 (r_number). That leaves at most
+     * w/2 + 3 + max(tw, ch)/4: taken for the widest road and the longest number text. */
+    float wmax = 0.0f, twmax = (float)(MM_ADDR_TEXT - 1) * cw;
+    for (int i = 0; i < MM_CLASS_COUNT; i++)
+        if (base_width[i] > wmax)
+            wmax = base_width[i];
+    c.margin = 0.5f * (wmax * r->wfac + 2.0f) + 3.0f + 0.25f * (twmax > ch ? twmax : ch);
+    while ((int)(W / c.cw + 1) * (int)(H / c.ch + 1) > MM_NUMBER_GRID * 8) {
+        c.cw *= 1.25f;
+        c.ch *= 1.25f;
+    }
+    c.gw = (int)(W / c.cw) + 1;
+    c.gh = (int)(H / c.ch) + 1;
+    memset(r->mem->grid, 0, sizeof r->mem->grid);
+    for (int mi = 0; mi < n_maps; mi++) {
+        mm_map *m = maps[mi];
+        if (!m->adr_blobs)
+            continue;
+        r->m = m;
+        r->shift = 32 - m->h.coord_bits;
+        int ts = 32 - m->h.tile_level, ov = m->h.max_overhang;
+        int64_t cx0 = (wx0 < 0 ? 0 : wx0) >> ts, cy0 = (wy0 < 0 ? 0 : wy0) >> ts;   /* tiles in the view */
+        int64_t cx1 = wx1 >> ts, cy1 = wy1 >> ts;
+        /* the view in file units, grown by the margin (+2 units for rounding): only numbers
+         * on pieces that reach into it are placed at all */
+        float fscale = r->scale * (float)(1u << r->shift);
+        int64_t mg = (int64_t)(c.margin / fscale) + 2;
+        mm_rect flt = {(int32_t)((wx0 >> r->shift) - mg), (int32_t)((wy0 >> r->shift) - mg),
+                       (int32_t)((wx1 >> r->shift) + mg), (int32_t)((wy1 >> r->shift) + mg)};
+        for (int64_t ty = cy0 - ov; ty <= cy1 + ov; ty++)
+            for (int64_t tx = cx0 - ov; tx <= cx1 + ov; tx++) {
+                if (m->off_extents && (tx < cx0 || tx > cx1 || ty < cy0 || ty > cy1)) {
+                    /* neighbouring tile: only if its roads reach into the view (its numbers
+                     * without a road lie inside the tile, so never in the view) */
+                    mm_rect ext;
+                    if (mm_tile_extent(m, (int32_t)tx, (int32_t)ty, &ext) ||
+                        ext.x1 < flt.x0 || ext.x0 > flt.x1 || ext.y1 < flt.y0 || ext.y0 > flt.y1)
+                        continue;
+                }
+                int e = addresses_in_tile(m, cache, (int32_t)tx, (int32_t)ty, &flt, r_number, &c);
+                if (e && e != MM_E_NOTILE && e != MM_E_LIMIT)
+                    return e;
+            }
+    }
+    return MM_OK;
+}
+
 int mm_render(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
               mm_render_mem *mem, mm_render_stats *stats)
 {
@@ -1569,6 +2346,20 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
     r.scale = (float)pow(2.0, v->zoom - 24.0);           /* 256 * 2^zoom / 2^32 */
     r.hw = v->width * 0.5f;
     r.hh = v->height * 0.5f;
+    /* the same scale for the integer path: scale * 256 = mantissa * 2^ex with the mantissa
+     * in [0.5, 1), kept with 31 bits whatever the zoom (ishift is 46..24 for zoom 0..22) */
+    int ex;
+    double mant = frexp((double)r.scale * SUBPX, &ex);
+    r.iscale = (int32_t)(mant * 2147483648.0);
+    r.ishift = 31 - ex;
+    if (r.ishift < 1 || r.ishift > 62) {                  /* a zoom far outside any map */
+        r.iscale = 0;
+        r.ishift = 1;
+    }
+    r.icx = v->width * (SUBPX / 2);
+    r.icy = v->height * (SUBPX / 2);
+    r.ixmax = (v->width + 2) * SUBPX;
+    r.iymax = (v->height + 2) * SUBPX;
     r.mpp = mm_view_mpp(v);
     float f = 1.6f / powf(r.mpp > 0.01f ? r.mpp : 0.01f, 0.6f);
     r.wfac = f < 0.18f ? 0.18f : (f > 1.4f ? 1.4f : f);
@@ -1581,8 +2372,9 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
     int64_t wx0 = (int64_t)r.cx - (int64_t)half_w, wx1 = (int64_t)r.cx + (int64_t)half_w;
     int64_t wy0 = (int64_t)r.cy - (int64_t)half_h, wy1 = (int64_t)r.cy + (int64_t)half_h;
 
-    /* a frame needs more tiles than the cache holds: drawing through it would drop each
-     * tile just before it is needed again, so this frame is decoded directly */
+    /* a frame of very many tiles is decoded directly: through the cache it would drop each
+     * tile just before it is needed again. (The cache's table may hold more tiles than
+     * this, for searches with many small ones; a frame that large rarely fits in bytes.) */
     if (cache) {
         int64_t need = 0;
         for (int mi = 0; mi < n_maps; mi++) {
@@ -1592,7 +2384,7 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
             int64_t h = ((wy1 >> ts) - ((wy0 < 0 ? 0 : wy0) >> ts) + 1 + 2 * H->max_overhang);
             need += w * h;
         }
-        if (need > MM_CACHE_TILES)
+        if (need > RENDER_CACHE_TILES)
             cache = NULL;
     }
     uint32_t misses0 = cache ? cache->misses + cache->fallbacks : 0;
@@ -1666,7 +2458,12 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
             }
         }
     }
-    if (want_places)                          /* no street labels at this zoom */
-        return render_places(&r, maps, n_maps, wx0, wy0, wx1, wy1);
+    if (want_places) {                        /* no street labels at this zoom */
+        int e = render_places(&r, maps, n_maps, wx0, wy0, wx1, wy1);
+        if (e)
+            return e;
+    }
+    if (mem && d->text && r.mpp < 1.3f && !(d->no_labels & MM_NO_HOUSE_NUMBERS))
+        return render_numbers(&r, maps, n_maps, wx0, wy0, wx1, wy1, cache);
     return MM_OK;
 }
