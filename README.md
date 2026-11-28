@@ -27,8 +27,9 @@ viewing and inspection on the desktop.
 - **Rendering.** Lines arrive projected, clipped and in drawing order, with casings, street
   labels, place names and house numbers placed so they don't overlap. You only supply
   `line` and `text` callbacks.
-- **Route search.** Fastest car route on the device, with work memory borrowed from the
-  tile cache.
+- **Route search.** Fastest car route on the device. The search's work memory and the
+  finished route both live in the tile cache, so one buffer is the whole RAM budget of
+  drawing and routing.
 - **Region files.** Neighbouring regions share one grid, so roads and routes join exactly
   at borders. Load several files at once.
 - **Optional extras.** One-way bits, searchable house numbers and postcodes, and city,
@@ -108,12 +109,19 @@ The [C README](c/README.md) covers the ports, the tile cache, routing and config
 | Label memory (street and place labels, house-number grid) | about 1.5 KiB |
 | Tile cache bookkeeping (optional, without its buffer) | 2.9 KiB on a 32-bit CPU with the default of 96 tiles |
 | Route search context (static) | 3.1 KiB on a 32-bit CPU |
-| Render, 900 × 700 view of central Hamburg, x86 | 11–21 ms incl. pixel drawing |
+| A stored route (inside the tile cache buffer) | 12 bytes per point, about 2–5 points per km |
+| Render, 900 × 700 view of central Hamburg, PC | 11–21 ms incl. pixel drawing |
 | Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, no cache) | 92–176 ms per frame |
-| Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, 200 kB cache) | 1–30 ms per frame |
+| Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, 200kB cache) | 1–30 ms per frame |
 | Required flash space (Germany, no service roads) | 67 MB |
 
 ## Verification
+
+Routing tested from "Kiel to Munich" which results in ~860km of planned routing passed with 250 kB of assigned cache.
+```
+./sdl_demo *.mmap --cache-kb 250
+route 10.09450,54.31544 -> 11.59478,48.17788: 859.5 km, 473 min, 144.7 ms, 3196 junctions (capacity 5290, 125 KiB), 2 attempt(s), 1545 points (18540 bytes kept in the cache)
+```
 
 minimap was tested against a custom ESP32-C6 board (ESP32-C6FH4: 512kB RAM, 4MB integrated flash) with an attached eInk display. minimap was given 200kB of RAM using the region "DE-SH" with a file size of 2.4MB for the demo.
 ```
