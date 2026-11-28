@@ -118,7 +118,7 @@ The [C README](c/README.md) covers the ports, the tile cache, routing and config
 
 ## Verification
 
-Routing tested from "Kiel to Munich" which results in ~925 km of planned routing passed with 200 kB of assigned cache.
+Routing tested from "Flensburg to Munich" which results in ~925 km of planned routing passed with 200 kB of assigned cache.
 ```
 ./sdl_demo *.mmap --cache-kb 200
 route 9.32394,54.81588 -> 11.59481,48.17790: 925.7 km, 509 min, 140.4 ms, 3300 junctions (capacity 4778, 100 KiB), 2 attempt(s), 1629 points (19548 bytes kept in the cache)
