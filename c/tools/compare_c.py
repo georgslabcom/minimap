@@ -1,7 +1,10 @@
-"""Compare the C driver's dump with the Python reader: tiles, pieces, elements, names."""
+"""Compare the C driver's dump with the Python reader: tiles, pieces, elements, names.
+usage: compare_c.py map.mmap
+Environment: MM_DUMP (the C tool, default ./mm_dump), MINIMAP_PY (folder of the Python
+reader, default ../../python from this file)."""
 import sys, subprocess, time
 import os
-sys.path.insert(0, os.environ.get("MINIMAP_PY", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "minimap")))
+sys.path.insert(0, os.environ.get("MINIMAP_PY", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python")))
 from minimap_read import MiniMap
 from minimap_common import NAME_REF_SEP
 

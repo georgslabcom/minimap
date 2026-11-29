@@ -1,8 +1,17 @@
 cmake_minimum_required(VERSION 3.10)
 project(minimap C)
 set(CMAKE_C_STANDARD 99)
+
+# The navigation module is optional: the driver, the route search and all other tools build
+# and work without it.
+option(MINIMAP_NAV "build the navigation module (minimap_nav.c)" ON)
+
 add_library(minimap STATIC minimap.c minimap_route.c)
 target_include_directories(minimap PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(MINIMAP_NAV)
+  target_sources(minimap PRIVATE minimap_nav.c)
+  target_compile_definitions(minimap PUBLIC MINIMAP_NAV=1)
+endif()
 if(NOT MSVC)
   target_compile_options(minimap PRIVATE -Wall -Wextra -Wpedantic)
   target_link_libraries(minimap PUBLIC m)
@@ -13,6 +22,12 @@ add_executable(mm_render_ppm tools/mm_render_ppm.c)
 target_link_libraries(mm_render_ppm minimap)
 add_executable(mm_route_test tools/mm_route_test.c)
 target_link_libraries(mm_route_test minimap)
+add_executable(mm_probe tools/mm_probe.c)
+target_link_libraries(mm_probe minimap)
+if(MINIMAP_NAV)
+  add_executable(mm_nav_test tools/mm_nav_test.c)
+  target_link_libraries(mm_nav_test minimap)
+endif()
 
 # SDL demo (optional): needs SDL2 and SDL2_ttf
 find_package(PkgConfig QUIET)

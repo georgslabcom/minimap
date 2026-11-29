@@ -8,8 +8,10 @@
  *    renderer projects and draws straight road segments with integers only, so that
  *    frames stay affordable without an FPU (ESP32-C3/C6, Cortex-M0/M3)
  *
- * Roads, street and place names, rendering, tile cache; route search in minimap_route.c.
- * House numbers, address search and GPS snapping follow in later modules.
+ * Roads, street and place names, house numbers, address search, rendering, tile cache,
+ * nearest road (mm_snap). Optional modules, each with its own header: route search in
+ * minimap_route.c (minimap_route.h), navigation with GPS fixes in minimap_nav.c
+ * (minimap_nav.h).
  */
 #ifndef MINIMAP_H
 #define MINIMAP_H
@@ -21,21 +23,31 @@
 extern "C" {
 #endif
 
-#define MM_DRIVER_VERSION "2026-11-28.2"   /* changes with every driver change */
+#define MM_DRIVER_VERSION "2026-11-29.14"   /* changes with every driver change */
 
 /* ---------------------------------------------------------------- configuration */
 #ifndef MM_READ_BUF
 #define MM_READ_BUF 64          /* bytes read from storage at a time (non-mapped)      */
 #endif
 #ifndef MM_MAX_LABELS
-#define MM_MAX_LABELS 64        /* labels per render call: places + streets (16 B each) */
+#define MM_MAX_LABELS 64        /* labels per render call: places + streets (16 B each);
+                                 * at most 255: mm_render_mem counts them in a byte */
+#endif
+#if MM_MAX_LABELS < 1 || MM_MAX_LABELS > 255
+#error "MM_MAX_LABELS must be 1..255"
 #endif
 #ifndef MM_ADDR_TEXT
-#define MM_ADDR_TEXT 24         /* house number text buffer ("12a", "12-14"), longer is cut */
+#define MM_ADDR_TEXT 24         /* house number text buffer ("12a", "12-14"); a longer text is
+                                 * cut after the last UTF-8 character that fits */
 #endif
 #ifndef MM_ADDR_POLY
 #define MM_ADDR_POLY 64         /* element ends of one road piece kept while placing its house
-                                 * numbers (12 B each, on the stack); real data: <= 39 */
+                                 * numbers (16 B each, on the stack). A number further along a
+                                 * longer piece is placed by reading the piece again: exact,
+                                 * but slower. Germany: 17 such pieces, up to 101 elements */
+#endif
+#if MM_ADDR_POLY < 2
+#error "MM_ADDR_POLY must be at least 2"
 #endif
 #ifndef MM_NUMBER_GRID
 #define MM_NUMBER_GRID 512      /* bytes of the house-number overlap grid in mm_render_mem */
@@ -66,7 +78,7 @@ typedef enum {
     MM_E_CRC = -5,       /* checksum mismatch (mm_check_crc)             */
     MM_E_NOTILE = -6,    /* no data in this tile                         */
     MM_E_LIMIT = -7,     /* a compile-time limit or a buffer is too small */
-    MM_E_NOROAD = -8,    /* route: no road near the start or the goal    */
+    MM_E_NOROAD = -8,    /* no road near the position (mm_snap; route: start or goal) */
     MM_E_NOROUTE = -9    /* route: start and goal are not connected      */
 } mm_err;
 
@@ -93,7 +105,7 @@ typedef struct {
 #define MM_FLAG_EXTENSIONS 0x10
 #define MM_FLAG_TILE_EXTENTS 0x20   /* the tile index tells how far each tile's roads reach */
 
-/* one open map file (one region). Size: about 2.6 KiB. */
+/* one open map file (one region). Size: 1,864 bytes, 1,848 on a 32-bit CPU. */
 typedef struct {
     mm_io io;
     mm_header h;
@@ -117,6 +129,8 @@ typedef struct {
     uint8_t hmax;
     uint16_t block_size;
     uint32_t n_blocks, off_block_offsets, off_block_data;
+    uint32_t tile_decodes;     /* statistics: tiles of this file decoded from storage so far
+                                * (mm_tile_decode, also when the cache or a search calls it) */
 } mm_map;
 
 /* road classes (id = drawing importance, 0 most important) */
@@ -137,7 +151,8 @@ void mm_world_to_lonlat(uint32_t wx, uint32_t wy, double *lon, double *lat);
 int mm_tile_find(mm_map *m, int32_t tx, int32_t ty, uint32_t *offset, uint32_t *size);
 
 /* street name by index (from mm_piece.name). Writes a 0-terminated UTF-8 string
- * "name" or "name\x1fref" or "\x1fref"; returns its length or an mm_err. */
+ * "name" or "name\x1fref" or "\x1fref"; returns its length or an mm_err: MM_E_LIMIT if
+ * the name does not fit into cap bytes, MM_E_FORMAT if there is no name of that index. */
 int mm_name(mm_map *m, uint32_t index, char *out, size_t cap);
 
 /* index of a label that is exactly 'name' (UTF-8), or -1 (binary search, a few blocks) */
@@ -285,6 +300,51 @@ int mm_cache_has_graph(const mm_cache *c, const mm_map *m, int32_t tx, int32_t t
 /* length of an element along the road (file units) */
 float mm_element_length(const mm_element *e);
 
+/* ---------------------------------------------------------------- nearest road
+ * The point on a road that is nearest to a position: for the ends of a route, a GPS fix or
+ * a tap on the map. Every road within 'radius' of the position is compared; with a
+ * direction of travel only the roads that run that way.
+ * Whole-number tests decide which elements can matter at all; floating point is used only
+ * for the elements within reach of the position, so a call stays cheap without an FPU. */
+typedef struct {
+    mm_map *map;               /* the file that holds the road piece */
+    int32_t tx, ty;            /* its tile */
+    uint32_t piece;            /* piece index within the tile (mm_piece.index) */
+    uint32_t element;          /* element of the piece that the point lies on */
+    float t;                   /* where on the element: fraction of its length, 0..1 */
+    int32_t x, y;              /* the point on the road, file units */
+    float d2;                  /* squared distance from the position to the point, file units */
+    int32_t name;              /* label index of the road (mm_name), -1 = no name */
+    uint8_t cls;               /* road class */
+    uint8_t oneway;            /* 1 = may only be driven in the piece's drawing direction */
+    int8_t along;              /* with a direction of travel: 1 = it follows the drawing direction
+                                * of the piece, -1 = it runs against it; 0 = none was given */
+    float dir_x, dir_y;        /* drawing direction of the road at the point, unit vector
+                                * (x east, y south) */
+    int32_t ax, ay, bx, by;    /* connection points before (A) and after (B) the point */
+    float la, lb;              /* road length from A to the point and from the point to B,
+                                * file units */
+} mm_road_pt;
+
+typedef struct {
+    uint16_t classes;          /* road classes to consider, bit n = class n; 0 = all */
+    float dir_x, dir_y;        /* direction of travel (x east, y south, any length);
+                                * 0, 0 = not known: no test */
+    float dir_cos;             /* a road fits the direction of travel if the cosine of the angle
+                                * between the two is at least this; 0 = 0.7071 (45 degrees).
+                                * A one-way road only fits in its own direction. */
+} mm_snap_opts;
+
+/* x, y and radius in file units; all maps must have the same coord_bits. radius: at most
+ * 2^20. opt may be NULL (all classes, no direction). Tiles are read through the cache if
+ * one is given (c may be NULL: each tile is then decoded from storage, the tile of the
+ * result twice).
+ * Returns MM_OK, MM_E_NOROAD (nothing within the radius, or nothing that fits the
+ * direction), MM_E_LIMIT (radius too large), MM_E_FORMAT or a storage error; *out is only
+ * valid after MM_OK. */
+int mm_snap(mm_map *const *maps, int n_maps, int32_t x, int32_t y, float radius,
+            const mm_snap_opts *opt, mm_cache *c, mm_road_pt *out);
+
 /* ---------------------------------------------------------------- house numbers
  * (encoder option --addresses). Most numbers are stored as ranges along a road piece and are
  * placed on the road; others are individual points at their own position. */
@@ -331,7 +391,8 @@ typedef struct {
     float width;               /* suggested line width in pixels */
 } mm_style;
 
-/* mm_style.cls of place labels (text callback): MM_PLACE_CLASS + MM_PLACE_CITY/TOWN/VILLAGE */
+/* mm_style.cls of place labels (text callback): MM_PLACE_CLASS + MM_PLACE_CITY/TOWN/VILLAGE.
+ * (MM_CLASS_COUNT itself is the style class of a drawn route: MM_ROUTE_CLASS, minimap_route.h) */
 #define MM_PLACE_CLASS (MM_CLASS_COUNT + 1)
 
 /* mm_style.cls of house numbers (text callback) */
@@ -369,8 +430,31 @@ typedef struct {
     uint8_t grid[MM_NUMBER_GRID];   /* screen cells holding a house number */
 } mm_render_mem;
 
+/* how a frame used the tile cache (mm_render_stats.cache) */
+enum {
+    MM_FRAME_UNCACHED = 0,         /* no cache given: every tile decoded for every pass */
+    MM_FRAME_CACHED = 1,           /* drawn through the cache */
+    MM_FRAME_TOO_MANY_TILES = 2,   /* more tiles than are drawn through a cache (48, or
+                                    * MM_CACHE_TILES if that is less): drawn as without one */
+    MM_FRAME_CACHE_TOO_SMALL = 3   /* the frame's tiles do not fit the cache together: one was
+                                    * dropped and needed again. From there on the frame was
+                                    * drawn as without a cache */
+};
+
+/* what one call of mm_render / mm_render_cached did */
 typedef struct {
-    uint32_t tiles, pieces, lines, labels, places, numbers;
+    uint32_t tiles;            /* tiles the frame read, each counted once */
+    uint32_t pieces;           /* road pieces the draw passes went through (not all are in
+                                * the view; one with an outline counts twice). Through a
+                                * cache only pieces whose box meets the view get that far,
+                                * without one every piece of a tile: the same frame counts
+                                * fewer with a cache. */
+    uint32_t lines;            /* calls of the line callback */
+    uint32_t labels, places, numbers;   /* street names, place names, house numbers written */
+    uint32_t decodes;          /* tiles decoded from storage during the call. Through a cache:
+                                * the tiles that were not in it. Without: every tile again
+                                * for each pass and class group that draws it. */
+    uint8_t cache;             /* MM_FRAME_... */
 } mm_render_stats;
 
 /* draw every visible road of all given maps (regions); mem may be NULL (no labels) */
@@ -384,87 +468,6 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
 /* metres per pixel at the view centre, and the class limit used automatically */
 float mm_view_mpp(const mm_view *v);
 int mm_auto_max_class(float mpp);
-
-/* ---------------------------------------------------------------- route search
- * Shortest travel time by car between two points, searched at run time on the road data
- * (FORMAT.md 4.1); files need flags bit 1 (encoder option --routing). Travel times come from
- * a speed per road class. Far from start and goal only major roads are searched (road
- * hierarchy), which keeps memory small; if that finds no route or runs out of memory, the
- * search is repeated with other limits.
- * Memory: all of it comes from the tile cache, so the cache's buffer is the one RAM budget
- * of map drawing and routing, and a cache is required.
- *  - While it runs, the search borrows work memory from the cache, about 22 bytes per
- *    junction it visits; the cache keeps working with the rest.
- *  - The route it found (12 bytes per point; about 2-5 points per km) stays in the cache
- *    buffer, at its top end: the cache is that much smaller until mm_route_release() or the
- *    next search. Everything else goes back to the cache.
- * A cache holds one route. A new search gives up the old route first, also if it then
- * fails. mm_route.pt points into the cache buffer: it is valid until the next
- * mm_route_find() with that cache, mm_route_release() or mm_cache_init(). */
-#define MM_ROUTE_CLASS MM_CLASS_COUNT   /* mm_style.cls used by mm_route_draw */
-#ifndef MM_ROUTE_WEIGHT
-#define MM_ROUTE_WEIGHT 1.5f            /* default of mm_route_opts.weight */
-#endif
-
-typedef struct {
-    int32_t x, y;              /* file units */
-    float s;                   /* sagitta of the arc from the previous point (0 = line) */
-} mm_route_pt;
-
-typedef struct {
-    const uint8_t *speed_kmh;  /* per road class (MM_CLASS_COUNT entries), NULL = defaults */
-    float near_m, mid_m, far_m;/* all roads within near_m of start/goal, up to tertiary within
-                                * mid_m, up to secondary within far_m, beyond only motorway,
-                                * trunk, primary and their links; 0 = 1500 / 6000 / 20000 */
-    float snap_m;              /* start/goal at most this far from a road; 0 = 300 */
-    float weight;              /* search estimate factor (weighted A*): larger = fewer junctions in
-                                * memory and fewer tile reads, routes may get longer in time (at
-                                * most by this factor, in practice a few %). 1 = best route;
-                                * 0 = MM_ROUTE_WEIGHT (1.5) */
-    /* called regularly during a long search (every 64 junctions), e.g. to let an RTOS run
-     * other tasks or feed a watchdog; NULL = not used */
-    void (*yield)(void *user);
-    void *yield_user;
-    uint32_t work_max;         /* most bytes the search may borrow from the cache as work memory;
-                                * 0 = three quarters of it, more than the cache = all of it.
-                                * A third of that is borrowed first, more only if the search
-                                * runs out of it. */
-} mm_route_opts;
-
-typedef struct {
-    mm_route_pt *pt;           /* the route's points, in the cache buffer (set by mm_route_find;
-                                * NULL = no route) */
-    uint32_t n;                /* points in the route (first = start on the road) */
-    uint8_t coord_bits;
-    float length_m, time_s;
-    /* after MM_E_LIMIT: cache bytes that were missing to store the route's points (a close
-     * guide, not exact: a larger cache changes the search a little). 0 = the search itself
-     * ran out of work memory (junctions) before it had a route. */
-    uint32_t missing_bytes;
-    /* statistics */
-    uint32_t nodes, node_cap;  /* junctions held at the end / capacity of the work memory */
-    uint32_t work_bytes;       /* work memory the search had borrowed */
-    uint32_t expanded, tile_visits, attempts;
-    uint32_t passed;           /* pass-through points followed without storing them */
-} mm_route;
-
-/* Search a route and store it in the cache (see above). r needs no preparation.
- * Returns MM_OK, MM_E_NOROAD, MM_E_NOROUTE, MM_E_LIMIT (no cache, or the cache is too small
- * for the search or for the route: see mm_route.missing_bytes), or a storage/format error.
- * On any error there is no route: r->pt is NULL, r->n is 0, and the cache has all of its
- * buffer back. */
-int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, double lon1, double lat1,
-                  const mm_route_opts *opt, mm_cache *cache, mm_route *r);
-
-/* give the route's memory back to the cache when the route is no longer needed; r->pt
- * becomes NULL. Harmless if r holds no route (any more). */
-void mm_route_release(mm_route *r, mm_cache *cache);
-
-/* static RAM used by the route search (its context; the work buffer comes on top) */
-uint32_t mm_route_static_size(void);
-
-/* draw the route over a map view (same view as mm_render), style cls = MM_ROUTE_CLASS */
-void mm_route_draw(const mm_route *r, const mm_view *v, const mm_draw *d);
 
 #ifdef __cplusplus
 }

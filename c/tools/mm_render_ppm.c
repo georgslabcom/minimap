@@ -91,8 +91,11 @@ int main(int argc, char **argv)
     /* decode-only timing (no drawing): render again with an empty line callback */
     mm_draw nd = d; nd.line = (void (*)(void *, int16_t, int16_t, int16_t, int16_t, const mm_style *))0;
     (void)nd;
-    printf("render %d: %u tiles, %u pieces, %u lines, %u labels, %.1f ms (incl. pixel drawing), %.2f m/px\n",
-           e, st.tiles, st.pieces, st.lines, st.labels, ms, mm_view_mpp(&v));
+    static const char *const how[4] = {"no cache", "through the cache", "cache not used: too many tiles",
+                                       "cache too small for the frame"};
+    printf("render %d: %u tiles, %u pieces, %u lines, %u labels, %.1f ms (incl. pixel drawing), %.2f m/px; "
+           "last frame: %u tile decodes, %s\n",
+           e, st.tiles, st.pieces, st.lines, st.labels, ms, mm_view_mpp(&v), st.decodes, how[st.cache & 3]);
     FILE *f = fopen(argv[1], "wb");
     fprintf(f, "P6\n%d %d\n255\n", W, H);
     fwrite(img, 1, sizeof img, f);

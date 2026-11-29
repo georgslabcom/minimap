@@ -512,8 +512,10 @@ static int huff_decode(br_t *b, const mm_map *m)
 
 int mm_name(mm_map *m, uint32_t index, char *out, size_t cap)
 {
-    if (index >= m->h.n_names || cap < 2)
+    if (index >= m->h.n_names)
         return MM_E_FORMAT;
+    if (cap < 2)
+        return MM_E_LIMIT;                    /* as for any name that does not fit */
     uint32_t blk = index / m->block_size;
     uint8_t o[8];
     if (rd(m, m->off_block_offsets + 4 * blk, o, 8))
@@ -702,9 +704,17 @@ int mm_postcode(mm_map *m, uint16_t index, char *out, size_t cap)
     return (int)n;
 }
 
+/* an element end on a piece's chord polyline: position relative to the piece's start,
+ * distance from there along the chords, sagitta of the element that ends here */
+typedef struct {
+    float x, y, cum, s;
+} addr_pt;
+
 /* one road piece of the tile while its ranges are placed */
 typedef struct {
     mm_map *m;
+    mm_cache *c;               /* the road tile is read through it (NULL = from storage) */
+    int32_t tx, ty;
     br_t b;                    /* address blob bitstream */
     uint32_t left;             /* ranges not read yet */
     uint32_t piece;            /* piece index of the pending range (UINT32_MAX = none) */
@@ -713,12 +723,13 @@ typedef struct {
     int err;
     void (*cb)(void *user, const mm_address *a);
     void *user;
-    /* the piece's chord polyline, relative to its start */
+    /* the piece's chord polyline: its start and the first MM_ADDR_POLY - 1 element ends.
+     * 'more' = the piece goes on beyond them (see addrseek) */
     int32_t sx, sy;
     uint32_t name;
-    uint8_t cls;
+    uint8_t cls, more;
     int n;
-    float px[MM_ADDR_POLY], py[MM_ADDR_POLY], cum[MM_ADDR_POLY], ps[MM_ADDR_POLY];
+    addr_pt pt[MM_ADDR_POLY];
     /* only numbers that can lie in 'view' are wanted (NULL = all): a piece whose box,
      * arc bulges included, misses it has its ranges read past without placing them */
     const mm_rect *view;
@@ -765,31 +776,102 @@ static void addr_next_range(addrctx *a)
         a->err = MM_E_FORMAT;
 }
 
-/* position at distance s (grid units) along the chord polyline, moved onto the arc of
- * that element (as drawn), with the road direction there */
-static void addr_place(const addrctx *a, float s, mm_address *out)
+/* The element at distance s of a piece that has more element ends than the polyline holds:
+ * found by reading the piece again, with the same arithmetic as ad_element(). Kept are the
+ * two ends of one element at a time: a polyline of two points. */
+typedef struct {
+    uint32_t piece;
+    int32_t sx, sy;
+    float s;
+    addr_pt pt[2];
+    uint8_t seen, hit;
+} addrseek;
+
+static int as_piece(void *user, const mm_piece *p)
+{
+    addrseek *k = (addrseek *)user;
+    if (p->index != k->piece)
+        return 1;
+    k->seen = 1;
+    return 0;
+}
+
+/* the next point of a chord polyline, after 'prev' */
+static void addr_step(addr_pt *q, const addr_pt *prev, const mm_element *e, int32_t sx, int32_t sy)
+{
+    float x = (float)(e->x1 - sx), y = (float)(e->y1 - sy);
+    float dx = x - prev->x, dy = y - prev->y;
+    q->x = x;
+    q->y = y;
+    q->s = e->s;
+    q->cum = prev->cum + sqrtf(dx * dx + dy * dy);
+}
+
+static void as_element(void *user, const mm_piece *p, const mm_element *e)
+{
+    addrseek *k = (addrseek *)user;
+    (void)p;
+    if (k->hit)
+        return;                               /* s lies on the element kept */
+    k->pt[0] = k->pt[1];
+    addr_step(&k->pt[1], &k->pt[0], e, k->sx, k->sy);
+    k->hit = k->s <= k->pt[1].cum;            /* else: the last element stays, as in place_on() */
+}
+
+/* position at distance s (grid units) along a chord polyline of n points that starts at
+ * (sx, sy), moved onto the arc of that element (as drawn), with the road direction there */
+static void place_on(const addr_pt *p, int n, int32_t sx, int32_t sy, float s, mm_address *out)
 {
     int i = 1;
-    if (s < 0.0f)
-        s = 0.0f;
-    while (i < a->n - 1 && s > a->cum[i])
+    while (i < n - 1 && s > p[i].cum)
         i++;
-    float seg = a->cum[i] - a->cum[i - 1];
-    float t = seg == 0.0f ? 0.0f : (s - a->cum[i - 1]) / seg;
+    float seg = p[i].cum - p[i - 1].cum;
+    float t = seg == 0.0f ? 0.0f : (s - p[i - 1].cum) / seg;
     if (t > 1.0f)
         t = 1.0f;
-    float dx = a->px[i] - a->px[i - 1], dy = a->py[i] - a->py[i - 1];
+    float dx = p[i].x - p[i - 1].x, dy = p[i].y - p[i - 1].y;
     float L = sqrtf(dx * dx + dy * dy);
     if (L == 0.0f)
         L = 1.0f;
     /* the arc's offset from its chord, as a parabola: 4 s t (1 - t) along n = (-e.y, e.x) */
-    float nx = -dy / L, ny = dx / L, sg = a->ps[i];
+    float nx = -dy / L, ny = dx / L, sg = p[i].s;
     float off = 4.0f * sg * t * (1.0f - t), slope = 4.0f * sg * (1.0f - 2.0f * t) / L;
-    out->x = a->sx + (int32_t)lroundf(a->px[i - 1] + t * dx + nx * off);
-    out->y = a->sy + (int32_t)lroundf(a->py[i - 1] + t * dy + ny * off);
+    out->x = sx + (int32_t)lroundf(p[i - 1].x + t * dx + nx * off);
+    out->y = sy + (int32_t)lroundf(p[i - 1].y + t * dy + ny * off);
     float tx = dx / L + nx * slope, ty = dy / L + ny * slope, tl = sqrtf(tx * tx + ty * ty);
     out->dir_x = tx / tl;
     out->dir_y = ty / tl;
+}
+
+/* the position of a house number at distance s along the current piece; 0 = the piece could
+ * not be read again (a->err is set) */
+static int addr_place(addrctx *a, float s, mm_address *out)
+{
+    if (s < 0.0f)
+        s = 0.0f;
+    if (a->more && s > a->pt[a->n - 1].cum) {
+        /* beyond the part that is held: rare (17 pieces in Germany), so the piece is read
+         * once more per number rather than held in a larger buffer on every call's stack.
+         * Through the cache this is a walk over the tile in RAM: the tile is in it, because
+         * this runs inside its visit (unless it was too large for the cache). */
+        addrseek k;
+        memset(&k, 0, sizeof k);
+        k.piece = a->piece;
+        k.sx = a->sx;
+        k.sy = a->sy;
+        k.s = s;
+        mm_tile_cb cb = {as_piece, as_element, NULL, &k};
+        int e = mm_tile_visit(a->m, a->c, a->tx, a->ty, 255, NULL, &cb);
+        if (e || !k.seen) {
+            if (!a->err)
+                a->err = e ? e : MM_E_FORMAT;
+            return 0;
+        }
+        place_on(k.pt, 2, a->sx, a->sy, s, out);
+        return 1;
+    }
+    place_on(a->pt, a->n, a->sx, a->sy, s, out);
+    return 1;
 }
 
 static void number_text(char *out, uint32_t n, char letter)
@@ -824,9 +906,10 @@ static void addr_emit_range(addrctx *a, int emit)
     if (emit) {
         for (uint32_t n = a->first; n <= a->last; n += (a->step ? a->step : 1)) {
             float s = span ? s0 + (float)(n - a->first) * (s1 - s0) / (float)span : s0;
-            addr_place(a, s, &ad);
-            number_text(ad.number, n, 0);
-            a->cb(a->user, &ad);
+            if (addr_place(a, s, &ad)) {
+                number_text(ad.number, n, 0);
+                a->cb(a->user, &ad);
+            }
             if (!a->step)
                 break;
         }
@@ -839,9 +922,10 @@ static void addr_emit_range(addrctx *a, int emit)
         uint32_t base = a->first + off * (a->step ? a->step : 1);
         if (emit) {
             float s = span ? s0 + (float)(base - a->first) * (s1 - s0) / (float)span : s0;
-            addr_place(a, s, &ad);
-            number_text(ad.number, base, letter);
-            a->cb(a->user, &ad);
+            if (addr_place(a, s, &ad)) {
+                number_text(ad.number, base, letter);
+                a->cb(a->user, &ad);
+            }
         }
     }
 }
@@ -860,8 +944,9 @@ static int ad_piece(void *user, const mm_piece *p)
     a->sy = a->by0 = a->by1 = p->sy;
     a->name = p->name;
     a->cls = p->cls;
+    a->more = 0;
     a->n = 1;
-    a->px[0] = a->py[0] = a->cum[0] = a->ps[0] = 0.0f;
+    memset(&a->pt[0], 0, sizeof a->pt[0]);
     return 0;
 }
 
@@ -877,22 +962,17 @@ static void ad_element(void *user, const mm_piece *p, const mm_element *e)
 {
     addrctx *a = (addrctx *)user;
     (void)p;
-    if (a->n >= MM_ADDR_POLY) {
-        a->err = MM_E_LIMIT;                  /* longer piece than MM_ADDR_POLY: rest ignored */
-        return;
-    }
-    float x = (float)(e->x1 - a->sx), y = (float)(e->y1 - a->sy);
-    float dx = x - a->px[a->n - 1], dy = y - a->py[a->n - 1];
-    a->px[a->n] = x;
-    a->py[a->n] = y;
-    a->ps[a->n] = e->s;
-    a->cum[a->n] = a->cum[a->n - 1] + sqrtf(dx * dx + dy * dy);
-    a->n++;
-    if (a->view) {
+    if (a->view) {                            /* the box covers the whole piece */
         int32_t pad = (int32_t)ceilf(fabsf(e->s));    /* an arc stays within |s| of its chord */
         ad_box(a, e->x0, e->y0, pad);
         ad_box(a, e->x1, e->y1, pad);
     }
+    if (a->n >= MM_ADDR_POLY) {
+        a->more = 1;                          /* the rest is read when a number lies on it */
+        return;
+    }
+    addr_step(&a->pt[a->n], &a->pt[a->n - 1], e, a->sx, a->sy);
+    a->n++;
 }
 
 static void ad_piece_end(void *user, const mm_piece *p)
@@ -921,6 +1001,20 @@ static int addr_blob(mm_map *m, int32_t tx, int32_t ty, br_t *b)
     return MM_OK;
 }
 
+/* A text of n bytes that was cut to fit its buffer: its length without a UTF-8 character
+ * that the cut left incomplete */
+static uint32_t utf8_whole(const char *s, uint32_t n)
+{
+    uint32_t k = n;
+    while (k > 0 && ((uint8_t)s[k - 1] & 0xC0) == 0x80)
+        k--;                                  /* the bytes that continue the last character */
+    if (k == 0)
+        return n;                             /* no first byte: not UTF-8, left as it is */
+    uint8_t lead = (uint8_t)s[k - 1];
+    uint32_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+    return k - 1 + need > n ? k - 1 : n;
+}
+
 /* the house numbers of a tile. With 'view' (file units) only those that can lie inside it
  * are placed and reported: at least all of them, possibly a few more from pieces that only
  * come close. The rest of the tile's records is still read, but costs no arithmetic. */
@@ -933,6 +1027,9 @@ static int addresses_in_tile(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, con
     if (e)
         return e;
     a.m = m;
+    a.c = c;
+    a.tx = tx;
+    a.ty = ty;
     a.cb = cb;
     a.user = user;
     a.view = view;
@@ -973,6 +1070,8 @@ static int addresses_in_tile(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, con
             if (j < MM_ADDR_TEXT - 1)
                 ad.number[j++] = (char)ch;
         }
+        if (len > j)
+            j = utf8_whole(ad.number, j);     /* cut, but not inside a character */
         ad.number[j] = 0;
         int wanted = !view || (ad.x >= view->x0 && ad.x <= view->x1 && ad.y >= view->y0 && ad.y <= view->y1);
         if (wanted && !a.b.err)
@@ -1069,7 +1168,7 @@ static int search_label(mm_map *m, mm_cache *c, uint32_t li, afind *f)
             uint32_t cell = (uint32_t)prev;
             int e = mm_addresses_in_tile(m, c, (int32_t)(m->h.tile_x0 + cell % m->h.tiles_w),
                                          (int32_t)(m->h.tile_y0 + cell / m->h.tiles_w), afind_cb, f);
-            if (e && e != MM_E_NOTILE && e != MM_E_LIMIT)
+            if (e && e != MM_E_NOTILE)
                 return e;
         }
     }
@@ -1138,6 +1237,7 @@ int mm_tile_decode(mm_map *m, int32_t tx, int32_t ty, int max_class, const mm_ti
     int e = mm_tile_find(m, tx, ty, &off, &size);
     if (e)
         return e;
+    m->tile_decodes++;
     br_t b;
     br_init(&b, m, off, off + size);
     uint32_t nruns = br_varint(&b);
@@ -1800,6 +1900,252 @@ void mm_arc_flatten(float dx, float dy, float s, float max_err,
     flat_rec(0.0f, 0.0f, dx, dy, s, max_err > 0 ? max_err : 0.5f, 0, pt, user);
 }
 
+/* ================================================================ nearest road */
+
+#define SNAP_MAX_RADIUS 1048576.0f
+
+typedef struct {
+    mm_road_pt *s;             /* the best point so far */
+    mm_map *m;
+    int32_t tx, ty;            /* the tile being read */
+    int32_t px, py;            /* the wanted position */
+    int32_t lim;               /* an element further away than this in x or in y is outside the
+                                * radius or cannot be nearer than the best so far */
+    float ux, uy, c2;          /* direction of travel (unit vector), squared cosine limit */
+    uint16_t classes;
+    uint8_t dir;               /* 1 = test the direction of travel */
+    uint8_t found;
+    /* the piece being walked */
+    uint32_t piece, k;
+    int32_t name;
+    uint8_t cls, oneway;
+} snapctx;
+
+static int sn_piece(void *user, const mm_piece *p)
+{
+    snapctx *c = (snapctx *)user;
+    c->piece = p->index;
+    c->cls = p->cls;
+    c->oneway = p->oneway;
+    c->name = p->name;
+    c->k = 0;
+    /* nonzero = skip the piece: its class is not wanted */
+    return p->cls > 15 || !((c->classes >> p->cls) & 1u);
+}
+
+/* one straight stretch A->B of the road, relative to the wanted position; it covers the
+ * fractions t0..t1 of its element */
+static void sn_try(snapctx *c, float ax, float ay, float bx, float by, float t0, float t1)
+{
+    float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    float t = l2 > 0.0f ? -(ax * dx + ay * dy) / l2 : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float qx = ax + t * dx, qy = ay + t * dy, d2 = qx * qx + qy * qy;
+    mm_road_pt *s = c->s;
+    if (c->found && !(d2 < s->d2))
+        return;
+    int8_t along = 0;
+    if (c->dir) {
+        float dot = dx * c->ux + dy * c->uy;
+        if (l2 <= 0.0f || !(dot * dot >= c->c2 * l2))
+            return;                           /* runs across the direction of travel */
+        if (dot < 0.0f && c->oneway)
+            return;                           /* one-way, and travel is against it */
+        along = dot < 0.0f ? -1 : 1;
+    }
+    c->found = 1;
+    s->d2 = d2;
+    s->map = c->m;
+    s->tx = c->tx;
+    s->ty = c->ty;
+    s->piece = c->piece;
+    s->cls = c->cls;
+    s->oneway = c->oneway;
+    s->name = c->name;
+    s->element = c->k;
+    s->t = t0 + t * (t1 - t0);
+    s->x = c->px + (int32_t)lroundf(qx);
+    s->y = c->py + (int32_t)lroundf(qy);
+    s->along = along;
+    s->dir_x = dx;                            /* made a unit vector at the end */
+    s->dir_y = dy;
+    /* from here on only nearer points count; two units of margin cover the rounding */
+    float d = sqrtf(d2);
+    if (d < (float)c->lim)
+        c->lim = (int32_t)d + 2 < c->lim ? (int32_t)d + 2 : c->lim;
+}
+
+typedef struct { snapctx *c; float ox, oy, lx, ly, step; int i; } sn_flat;
+
+static void sn_count_pt(void *user, float x, float y)
+{
+    (void)x; (void)y;
+    (*(int *)user)++;
+}
+
+static void sn_flat_pt(void *user, float x, float y)
+{
+    sn_flat *a = (sn_flat *)user;         /* x, y relative to the element start */
+    x += a->ox;
+    y += a->oy;
+    sn_try(a->c, a->lx, a->ly, x, y, a->step * (float)a->i, a->step * (float)(a->i + 1));
+    a->lx = x;
+    a->ly = y;
+    a->i++;
+}
+
+static void sn_element(void *user, const mm_piece *p, const mm_element *e)
+{
+    snapctx *c = (snapctx *)user;
+    (void)p;
+    /* whole numbers first: the box around the element, grown by the bulge of an arc. Most
+     * elements of a tile end here. */
+    int32_t x0 = e->x0, x1 = e->x1, y0 = e->y0, y1 = e->y1, v;
+    if (x0 > x1) { v = x0; x0 = x1; x1 = v; }
+    if (y0 > y1) { v = y0; y0 = y1; y1 = v; }
+    int32_t lim = c->lim;
+    if (e->type) {
+        float bulge = fabsf(e->s);
+        lim += bulge < SNAP_MAX_RADIUS ? (int32_t)bulge + 1 : (int32_t)SNAP_MAX_RADIUS;
+    }
+    if (x0 - c->px > lim || c->px - x1 > lim || y0 - c->py > lim || c->py - y1 > lim) {
+        c->k++;
+        return;
+    }
+    float ax = (float)(e->x0 - c->px), ay = (float)(e->y0 - c->py);
+    if (e->s == 0.0f) {
+        sn_try(c, ax, ay, (float)(e->x1 - c->px), (float)(e->y1 - c->py), 0.0f, 1.0f);
+    } else {
+        /* the flattened points are spread evenly along the arc (equal halves) */
+        float dx = (float)(e->x1 - e->x0), dy = (float)(e->y1 - e->y0);
+        int n = 0;
+        mm_arc_flatten(dx, dy, e->s, 0.5f, sn_count_pt, &n);
+        sn_flat a = {c, ax, ay, ax, ay, 1.0f / (float)(n ? n : 1), 0};
+        mm_arc_flatten(dx, dy, e->s, 0.5f, sn_flat_pt, &a);
+    }
+    c->k++;
+}
+
+/* second pass over the chosen piece: the connection points around the point */
+typedef struct {
+    mm_road_pt *s;
+    int in, done;
+    uint32_t k;
+    int32_t lx, ly;
+    float acc;
+} spanctx;
+
+static int sp_piece(void *user, const mm_piece *p)
+{
+    spanctx *c = (spanctx *)user;
+    c->in = p->index == c->s->piece;
+    c->k = 0;
+    c->lx = p->sx;
+    c->ly = p->sy;
+    c->acc = 0.0f;
+    return !c->in;
+}
+
+static void sp_element(void *user, const mm_piece *p, const mm_element *e)
+{
+    spanctx *c = (spanctx *)user;
+    (void)p;
+    if (c->done)
+        return;
+    mm_road_pt *s = c->s;
+    float L = mm_element_length(e);
+    if (c->k == s->element) {
+        s->ax = c->lx;
+        s->ay = c->ly;
+        s->la = c->acc + s->t * L;
+        c->acc = (1.0f - s->t) * L;
+    } else {
+        c->acc += L;
+    }
+    if (e->node) {
+        if (c->k >= s->element) {
+            s->bx = e->x1;
+            s->by = e->y1;
+            s->lb = c->acc;
+            c->done = 1;
+        }
+        c->lx = e->x1;
+        c->ly = e->y1;
+        if (c->k < s->element)
+            c->acc = 0.0f;
+    }
+    c->k++;
+}
+
+int mm_snap(mm_map *const *maps, int n_maps, int32_t x, int32_t y, float radius,
+            const mm_snap_opts *opt, mm_cache *cache, mm_road_pt *s)
+{
+    memset(s, 0, sizeof(*s));
+    if (n_maps < 1)
+        return MM_E_FORMAT;
+    for (int i = 1; i < n_maps; i++)
+        if (maps[i]->h.coord_bits != maps[0]->h.coord_bits)
+            return MM_E_FORMAT;
+    if (!(radius >= 0.0f))
+        radius = 0.0f;
+    if (radius > SNAP_MAX_RADIUS)
+        return MM_E_LIMIT;
+    int32_t R = (int32_t)radius + 1;
+    mm_rect q = {x - R, y - R, x + R, y + R};
+    snapctx c;
+    memset(&c, 0, sizeof c);
+    c.s = s;
+    c.px = x;
+    c.py = y;
+    c.lim = R;
+    c.classes = opt && opt->classes ? opt->classes : 0xFFFFu;
+    if (opt && (opt->dir_x != 0.0f || opt->dir_y != 0.0f)) {
+        float l = sqrtf(opt->dir_x * opt->dir_x + opt->dir_y * opt->dir_y);
+        float cs = opt->dir_cos > 0.0f ? (opt->dir_cos < 1.0f ? opt->dir_cos : 1.0f) : 0.7071f;
+        c.ux = opt->dir_x / l;
+        c.uy = opt->dir_y / l;
+        c.c2 = cs * cs;
+        c.dir = 1;
+    }
+    mm_tile_cb cb = {sn_piece, sn_element, NULL, &c};
+    /* every tile of every map whose roads can reach the square around the position */
+    for (int mi = 0; mi < n_maps; mi++) {
+        mm_map *m = maps[mi];
+        int sh = m->h.coord_bits - m->h.tile_level, ov = m->h.max_overhang;
+        int32_t tx0 = (q.x0 >> sh) - ov, tx1 = (q.x1 >> sh) + ov;
+        int32_t ty0 = (q.y0 >> sh) - ov, ty1 = (q.y1 >> sh) + ov;
+        for (int32_t ty = ty0; ty <= ty1; ty++)
+            for (int32_t tx = tx0; tx <= tx1; tx++) {
+                mm_rect ext;
+                int ee = mm_tile_extent(m, tx, ty, &ext);
+                if (ee == MM_E_NOTILE)
+                    continue;
+                if (ee)
+                    return ee;                /* not read: the nearest road may be in it */
+                if (ext.x1 < q.x0 || ext.x0 > q.x1 || ext.y1 < q.y0 || ext.y0 > q.y1)
+                    continue;
+                c.m = m;
+                c.tx = tx;
+                c.ty = ty;
+                int e = mm_tile_visit(m, cache, tx, ty, 255, &q, &cb);
+                if (e && e != MM_E_NOTILE)
+                    return e;
+            }
+    }
+    if (!c.found || s->d2 > radius * radius)
+        return MM_E_NOROAD;
+    float l = sqrtf(s->dir_x * s->dir_x + s->dir_y * s->dir_y);
+    if (l > 0.0f) {
+        s->dir_x /= l;
+        s->dir_y /= l;
+    }
+    spanctx sp = {s, 0, 0, 0, 0, 0, 0.0f};
+    mm_tile_cb scb = {sp_piece, sp_element, NULL, &sp};
+    int e = mm_tile_visit(s->map, cache, s->tx, s->ty, 255, NULL, &scb);
+    return e ? e : (sp.done ? MM_OK : MM_E_FORMAT);
+}
+
 /* ================================================================ rendering */
 
 float mm_view_mpp(const mm_view *v)
@@ -2317,7 +2663,7 @@ static int render_numbers(rctx *r, mm_map *const *maps, int n_maps, int64_t wx0,
                         continue;
                 }
                 int e = addresses_in_tile(m, cache, (int32_t)tx, (int32_t)ty, &flt, r_number, &c);
-                if (e && e != MM_E_NOTILE && e != MM_E_LIMIT)
+                if (e && e != MM_E_NOTILE)
                     return e;
             }
     }
@@ -2330,6 +2676,91 @@ int mm_render(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *
     return mm_render_cached(maps, n_maps, v, d, mem, stats, NULL);
 }
 
+/* the tiles of one map that a frame looks at */
+typedef struct {
+    int64_t tx0, ty0, tx1, ty1;               /* all of them: the view and max_overhang around it,
+                                               * within the map's grid */
+    int64_t cx0, cy0, cx1, cy1;               /* those the view lies in */
+    mm_rect flt;                              /* the view in file units, grown by 16 px for line
+                                               * widths: what a neighbouring tile must reach */
+} frame_span;
+
+static void frame_tiles(const mm_map *m, float scale, int64_t wx0, int64_t wy0, int64_t wx1, int64_t wy1,
+                        frame_span *f)
+{
+    int shift = 32 - m->h.coord_bits;
+    int ts = m->h.coord_bits - m->h.tile_level + shift;        /* 2^32 units -> tile */
+    int ov = m->h.max_overhang;
+    f->cx0 = (wx0 < 0 ? 0 : wx0) >> ts;
+    f->cy0 = (wy0 < 0 ? 0 : wy0) >> ts;
+    f->cx1 = wx1 >> ts;
+    f->cy1 = wy1 >> ts;
+    f->tx0 = f->cx0 - ov;
+    f->ty0 = f->cy0 - ov;
+    f->tx1 = f->cx1 + ov;
+    f->ty1 = f->cy1 + ov;
+    if (f->tx0 < m->h.tile_x0) f->tx0 = m->h.tile_x0;
+    if (f->ty0 < m->h.tile_y0) f->ty0 = m->h.tile_y0;
+    if (f->tx1 > (int64_t)m->h.tile_x0 + m->h.tiles_w - 1) f->tx1 = (int64_t)m->h.tile_x0 + m->h.tiles_w - 1;
+    if (f->ty1 > (int64_t)m->h.tile_y0 + m->h.tiles_h - 1) f->ty1 = (int64_t)m->h.tile_y0 + m->h.tiles_h - 1;
+    int64_t mg = (int64_t)(16.0f / (scale * (float)(1u << shift))) + 1;
+    f->flt.x0 = (int32_t)((wx0 >> shift) - mg);
+    f->flt.y0 = (int32_t)((wy0 >> shift) - mg);
+    f->flt.x1 = (int32_t)((wx1 >> shift) + mg);
+    f->flt.y1 = (int32_t)((wy1 >> shift) + mg);
+}
+
+/* Does the frame fit a cache: has it at most RENDER_CACHE_TILES tiles to read? Counted are
+ * the tiles that exist and that the frame reads (in the view, or a neighbour whose roads
+ * reach into it), with the tile index and the extents alone. A map that does not cover the
+ * view counts nothing, however many maps are open. Frames whose tile ranges are far too
+ * large are not counted through: looking up thousands of tiles costs more than the answer
+ * is worth, and such a frame has too many. */
+static int frame_fits_cache(mm_map *const *maps, int n_maps, float scale, int64_t wx0, int64_t wy0,
+                            int64_t wx1, int64_t wy1)
+{
+    int64_t range = 0;
+    for (int mi = 0; mi < n_maps; mi++) {
+        frame_span f;
+        frame_tiles(maps[mi], scale, wx0, wy0, wx1, wy1, &f);
+        if (f.tx1 >= f.tx0 && f.ty1 >= f.ty0)
+            range += (f.tx1 - f.tx0 + 1) * (f.ty1 - f.ty0 + 1);
+    }
+    if (range <= RENDER_CACHE_TILES)
+        return 1;
+    if (range > 8 * RENDER_CACHE_TILES)
+        return 0;
+    int need = 0;
+    for (int mi = 0; mi < n_maps; mi++) {
+        mm_map *m = maps[mi];
+        frame_span f;
+        frame_tiles(m, scale, wx0, wy0, wx1, wy1, &f);
+        for (int64_t ty = f.ty0; ty <= f.ty1; ty++)
+            for (int64_t tx = f.tx0; tx <= f.tx1; tx++) {
+                mm_rect ext;
+                if (mm_tile_extent(m, (int32_t)tx, (int32_t)ty, &ext))
+                    continue;                 /* no such tile */
+                if (m->off_extents && (tx < f.cx0 || tx > f.cx1 || ty < f.cy0 || ty > f.cy1) &&
+                    (ext.x1 < f.flt.x0 || ext.x0 > f.flt.x1 || ext.y1 < f.flt.y0 || ext.y0 > f.flt.y1))
+                    continue;                 /* a neighbour that stays outside */
+                if (++need > RENDER_CACHE_TILES)
+                    return 0;
+            }
+    }
+    return 1;
+}
+
+static uint32_t tile_decodes(mm_map *const *maps, int n_maps)
+{
+    uint32_t n = 0;
+    for (int i = 0; i < n_maps; i++)
+        n += maps[i]->tile_decodes;
+    return n;
+}
+
+static int render_frame(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
+                        mm_render_mem *mem, mm_render_stats *stats, mm_cache *cache);
+
 int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
                      mm_render_mem *mem, mm_render_stats *stats, mm_cache *cache)
 {
@@ -2337,6 +2768,15 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
     if (!stats)
         stats = &dummy;
     memset(stats, 0, sizeof(*stats));
+    uint32_t before = tile_decodes(maps, n_maps);
+    int e = render_frame(maps, n_maps, v, d, mem, stats, cache);
+    stats->decodes = tile_decodes(maps, n_maps) - before;
+    return e;
+}
+
+static int render_frame(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
+                        mm_render_mem *mem, mm_render_stats *stats, mm_cache *cache)
+{
     rctx r;
     memset(&r, 0, sizeof(r));
     r.d = d;
@@ -2375,17 +2815,13 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
     /* a frame of very many tiles is decoded directly: through the cache it would drop each
      * tile just before it is needed again. (The cache's table may hold more tiles than
      * this, for searches with many small ones; a frame that large rarely fits in bytes.) */
-    if (cache) {
-        int64_t need = 0;
-        for (int mi = 0; mi < n_maps; mi++) {
-            const mm_header *H = &maps[mi]->h;
-            int ts = H->coord_bits - H->tile_level + 32 - H->coord_bits;
-            int64_t w = ((wx1 >> ts) - ((wx0 < 0 ? 0 : wx0) >> ts) + 1 + 2 * H->max_overhang);
-            int64_t h = ((wy1 >> ts) - ((wy0 < 0 ? 0 : wy0) >> ts) + 1 + 2 * H->max_overhang);
-            need += w * h;
-        }
-        if (need > RENDER_CACHE_TILES)
-            cache = NULL;
+    if (cache && (!cache->buf || !cache->size))
+        cache = NULL;                         /* a cache without memory */
+    if (cache && !frame_fits_cache(maps, n_maps, r.scale, wx0, wy0, wx1, wy1)) {
+        cache = NULL;
+        stats->cache = MM_FRAME_TOO_MANY_TILES;
+    } else if (cache) {
+        stats->cache = MM_FRAME_CACHED;
     }
     uint32_t misses0 = cache ? cache->misses + cache->fallbacks : 0;
     int want_labels = mem && d->text && r.mpp < 4.0f && !(d->no_labels & MM_NO_STREET_LABELS);
@@ -2403,8 +2839,6 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
             if (e)
                 return e;
         }
-        if (cache && pass == 1 && cache->misses + cache->fallbacks - misses0 > stats->tiles)
-            cache = NULL;                     /* too small in bytes for this view: thrashing */
         r.labels = label_pass;
         r.pass = d->casing ? pass : MM_PASS_FILL;
         for (int gi = 0; gi < N_GROUPS; gi++) {
@@ -2419,40 +2853,36 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
                 r.m = m;
                 r.shift = 32 - m->h.coord_bits;
                 r.fscale = r.scale * (float)(1u << r.shift);
-                int ts = m->h.coord_bits - m->h.tile_level + r.shift;    /* 2^32 units -> tile */
-                int ov = m->h.max_overhang;
-                int64_t tx0 = (wx0 < 0 ? 0 : wx0) >> ts, tx1 = wx1 >> ts;
-                int64_t ty0 = (wy0 < 0 ? 0 : wy0) >> ts, ty1 = wy1 >> ts;
-                int64_t cx0 = tx0, cx1 = tx1, cy0 = ty0, cy1 = ty1;     /* tiles in the view */
-                tx0 -= ov; ty0 -= ov; tx1 += ov; ty1 += ov;
-                if (tx0 < m->h.tile_x0) tx0 = m->h.tile_x0;
-                if (ty0 < m->h.tile_y0) ty0 = m->h.tile_y0;
-                if (tx1 > (int64_t)m->h.tile_x0 + m->h.tiles_w - 1) tx1 = (int64_t)m->h.tile_x0 + m->h.tiles_w - 1;
-                if (ty1 > (int64_t)m->h.tile_y0 + m->h.tiles_h - 1) ty1 = (int64_t)m->h.tile_y0 + m->h.tiles_h - 1;
+                frame_span f;
+                frame_tiles(m, r.scale, wx0, wy0, wx1, wy1, &f);
                 mm_tile_cb cb = {r_piece, r_element, r_piece_end, &r};
-                /* view in file units, grown by 16 px for line widths: pieces outside are
-                 * skipped by the cache without any arithmetic */
-                int fsh = r.shift;
-                int64_t mg = (int64_t)(16.0f / r.fscale) + 1;
-                mm_rect flt = {(int32_t)((wx0 >> fsh) - mg), (int32_t)((wy0 >> fsh) - mg),
-                               (int32_t)((wx1 >> fsh) + mg), (int32_t)((wy1 >> fsh) + mg)};
-                for (int64_t ty = ty0; ty <= ty1; ty++)
-                    for (int64_t tx = tx0; tx <= tx1; tx++) {
-                        if (m->off_extents && (tx < cx0 || tx > cx1 || ty < cy0 || ty > cy1)) {
+                for (int64_t ty = f.ty0; ty <= f.ty1; ty++)
+                    for (int64_t tx = f.tx0; tx <= f.tx1; tx++) {
+                        if (m->off_extents && (tx < f.cx0 || tx > f.cx1 || ty < f.cy0 || ty > f.cy1)) {
                             /* neighbouring tile: read it only if its roads reach into the view */
                             mm_rect ext;
                             if (mm_tile_extent(m, (int32_t)tx, (int32_t)ty, &ext) ||
-                                ext.x1 < flt.x0 || ext.x0 > flt.x1 || ext.y1 < flt.y0 || ext.y0 > flt.y1)
+                                ext.x1 < f.flt.x0 || ext.x0 > f.flt.x1 || ext.y1 < f.flt.y0 || ext.y0 > f.flt.y1)
                                 continue;
                         }
-                        /* with a cache: decode all classes of the frame once, then filter */
-                        int e = cache ? mm_tile_visit(m, cache, (int32_t)tx, (int32_t)ty, max_class, &flt, &cb)
+                        /* with a cache: decode all classes of the frame once, then filter
+                         * (pieces outside the view are skipped without any arithmetic) */
+                        int e = cache ? mm_tile_visit(m, cache, (int32_t)tx, (int32_t)ty, max_class, &f.flt, &cb)
                                       : mm_tile_decode(m, (int32_t)tx, (int32_t)ty, r.hi, &cb);
                         if (e == MM_OK) {
                             if (pass == 0 && r.lo == first_lo)
                                 stats->tiles++;
                         } else if (e != MM_E_NOTILE) {
                             return e;
+                        }
+                        /* The first class group reads every tile of the frame once. A tile
+                         * that has to be decoded after that was dropped for another tile of
+                         * this frame (or is larger than the buffer): the cache is too small
+                         * in bytes, and from here on every visit would decode, twice where
+                         * room must be made first. The rest of the frame is drawn without it. */
+                        if (cache && cache->misses + cache->fallbacks - misses0 > stats->tiles) {
+                            cache = NULL;
+                            stats->cache = MM_FRAME_CACHE_TOO_SMALL;
                         }
                     }
             }
