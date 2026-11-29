@@ -7,8 +7,8 @@
 
 minimap turns OpenStreetMap extracts into small `.mmap` files, with roads stored as lines
 and circular arcs plus street names. A dependency-free C driver reads and renders them
-straight from flash on devices like the ESP32 and Cortex-M. Python tools handle encoding,
-viewing and inspection on the desktop.
+straight from flash on devices like the ESP32 and Cortex-M, finds routes and puts GPS fixes
+on the road. Python tools handle encoding, viewing and inspection on the desktop.
 
 ```
  .osm.pbf ──► minimap_encode.py ──► hamburg.mmap ──► C driver on your device
@@ -25,7 +25,8 @@ viewing and inspection on the desktop.
   memory dynamically. It uses about 1.8 KiB RAM per open map and reads from SPI flash or
   memory-mapped storage. Straight road segments are projected and drawn with integers
   only, which keeps frames affordable on MCUs without an FPU.
-- **Optional cache.** A optional RAM cache enables routing and navigation and speeds up render times.
+- **Optional cache.** An optional RAM cache enables routing and speeds up render times: each
+  tile is decoded once and then drawn from RAM, also with many region files open.
 - **Infinite zoom levels** The driver supports unlimited zoom levels as map data is not pre-rendered
   but calculated on the fly. 
 - **Rendering.** Lines arrive projected, clipped and in drawing order, with casings, street
@@ -33,7 +34,12 @@ viewing and inspection on the desktop.
   `line` and `text` callbacks.
 - **Route search.** Fastest car route on the device. The search's work memory and the
   finished route both live in the tile cache, so one buffer is the whole RAM budget of
-  drawing and routing.
+  drawing and routing. A route can start on the road the vehicle is on, in the direction
+  it travels.
+- **Navigation.** Finds the nearest road to a position, also by direction of travel, so a
+  GPS fix lands on the right carriageway. Follows a route: position on it, distance and
+  time left, arrival, and "the route was left", after which a new route starts from where
+  the vehicle is. An optional module; the driver and the route search work without it.
 - **Region files.** Neighbouring regions share one grid, so roads and routes join exactly
   at borders. Load several files at once.
 - **Optional extras.** One-way bits, searchable house numbers and postcodes, and city,
@@ -45,7 +51,9 @@ viewing and inspection on the desktop.
 |---|---|
 | [`python/`](python) | encoder, reader, desktop viewer, Germany download script |
 | [`python/FORMAT.md`](python/FORMAT.md) | byte-level file format specification |
-| [`c/`](c) | C driver (`minimap.h`, `minimap.c`, `minimap_route.c`), PC tools, SDL emulator |
+| [`c/`](c) | C driver (`minimap.h`, `minimap.c`), optional route search (`minimap_route.h`, `minimap_route.c`) and navigation (`minimap_nav.h`, `minimap_nav.c`) |
+| [`c/tools/`](c/tools) | PC tools and the checks against the Python reader |
+| [`c/examples/`](c/examples) | SDL emulator, with a demo drive |
 
 ## Quick start
 
@@ -78,6 +86,9 @@ mkdir build && cd build
 cmake .. && make
 ./mm_render_ppm out.ppm labels.txt 9.99 53.55 16 ../../python/hamburg.mmap
 ./sdl_demo ../../python/hamburg.mmap                 # if SDL2 + SDL2_ttf are installed
+./sdl_demo --route 9.935,53.55,10.03,53.585 ../../python/hamburg.mmap
+echo "9.935 53.55 10.03 53.585" | ./mm_route_test 200 ../../python/hamburg.mmap   # a route, 200 KiB cache
+echo "9.9935 53.5525 10 0" | ./mm_nav_test 200 ../../python/hamburg.mmap          # a GPS fix: lon lat speed course
 ```
 
 ### 4. Use it on a device
@@ -96,23 +107,44 @@ static mm_render_mem mem;
 mm_render(maps, 1, &view, &draw, &mem, NULL);
 ```
 
-The [C README](c/README.md) covers the ports, the tile cache, routing and configuration.
+With a tile cache, a route and a GPS fix on its road:
+
+```c
+#include "minimap_route.h"
+#include "minimap_nav.h"
+
+static uint8_t cache_buf[200 * 1024];
+static mm_cache cache;
+mm_cache_init(&cache, cache_buf, sizeof cache_buf);
+mm_render_cached(maps, 1, &view, &draw, &mem, NULL, &cache);
+
+mm_route route;                                       /* its points live in the cache buffer */
+if (mm_route_find(maps, 1, lon0, lat0, lon1, lat1, NULL, &cache, &route) == MM_OK)
+    mm_route_draw(&route, &view, &draw);
+
+mm_nav_fix fix = { lon, lat, speed_ms, course_deg, unix_ms };
+mm_nav_pos pos;                                       /* the fix on its road */
+mm_nav_snap(maps, 1, &fix, NULL, &cache, &pos);
+```
+
+The [C README](c/README.md) covers the ports, the tile cache, routing, navigation and
+configuration.
 
 ## Documentation
 
 - [Python tools](python/README.md): encoding options, viewer, reader CLI and library
-- [C driver](c/README.md): building, integration, route search, PC tools
+- [C driver](c/README.md): building, integration, tile cache, route search, navigation,
+  PC tools, emulator and checks
 - [File format](python/FORMAT.md): full specification for writing your own reader
 
 ## Performance
 
 | Measurement | Result |
 |---|---|
-| Driver code size, without the C library | 31 KiB on Cortex-M (Thumb-2, `-Os`), 41 KiB on RISC-V (RV32IMAC, `-Os`), 55 KiB on x86-64 (`-O2`); a third of it is the optional route search |
-| RAM per open map | 1,844 bytes on a 32-bit CPU |
+| Driver code size, without the C library | 37 KiB on Cortex-M4 (Thumb-2, `-Os`), 47 KiB on RISC-V (RV32IMAC, `-Os`), 68 KiB on x86-64 (`-O2`); about 28 % of it is the optional route search and 10 % the optional navigation |
+| RAM per open map | 1,848 bytes on a 32-bit CPU |
 | Label memory (street and place labels, house-number grid) | about 1.5 KiB |
 | Tile cache bookkeeping (optional, without its buffer) | 2.9 KiB on a 32-bit CPU with the default of 96 tiles |
-| Route search context (static) | 3.1 KiB on a 32-bit CPU |
 | A stored route (inside the tile cache buffer) | 12 bytes per point, about 2–5 points per km |
 | Render, 900 × 700 view of central Hamburg, PC | 11–21 ms incl. pixel drawing |
 | Render, 184 × 74 view on ESP32-C6 (160 MHz, no FPU, no cache) | 92–176 ms per frame |
@@ -120,6 +152,11 @@ The [C README](c/README.md) covers the ports, the tile cache, routing and config
 | Required flash space (Germany, no service roads) | 67 MB |
 
 ## Verification
+
+The driver is checked against the Python reader on the same files: every tile, road piece
+and name, the house numbers, route times against the best possible time, and GPS fixes on
+roads and on routes with simulated drives. These checks are in [`c/tools/`](c/tools) and
+described in the [C README](c/README.md).
 
 Routing tested from "Flensburg to Munich" which results in ~925 km of planned routing passed with 200 kB of assigned cache.
 ```
@@ -149,8 +186,12 @@ Optional parts are announced by header flags.
 Not supported yet:
 
 - Turn restrictions, speed limits and access rules in route search
-- GPS snapping and turn-by-turn instructions
+- Turn-by-turn instructions
+- Road closures and traffic jams
 - Packages for Arduino, PlatformIO and ESP-IDF
+
+The navigation has been tested with simulated GPS fixes so far; recorded drives are still
+to come.
 
 ## Map data
 
