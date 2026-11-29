@@ -18,13 +18,16 @@ viewing and inspection on the desktop.
 
 ## Features
 
-- **Small files.** All drivable streets of Hamburg (8,166 km) fit in ~600 KiB at 2 m
+- **Small files.** All drivable streets of Hamburg (8,166 km) fit in ~600 KiB flash at 2 m
   accuracy without service roads.
 - **Accurate.** Every decoded road stays within the chosen tolerance of the OSM source.
 - **Made for MCUs.** The driver is C99, has no dependencies beyond libc and allocates no
   memory dynamically. It uses about 1.8 KiB RAM per open map and reads from SPI flash or
   memory-mapped storage. Straight road segments are projected and drawn with integers
   only, which keeps frames affordable on MCUs without an FPU.
+- **Optional cache.** A optional RAM cache enables routing and navigation and speeds up render times.
+- **Infinite zoom levels** The driver supports unlimited zoom levels as map data is not pre-rendered
+  but calculated on the fly. 
 - **Rendering.** Lines arrive projected, clipped and in drawing order, with casings, street
   labels, place names and house numbers placed so they don't overlap. You only supply
   `line` and `text` callbacks.
