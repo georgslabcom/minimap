@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define MM_DRIVER_VERSION "2026-11-29.14"   /* changes with every driver change */
+#define MM_DRIVER_VERSION "2026-11-30.14"    /* changes with every driver change */
 
 /* ---------------------------------------------------------------- configuration */
 #ifndef MM_READ_BUF
@@ -55,16 +55,6 @@ extern "C" {
 #ifndef MM_NAME_MAX
 #define MM_NAME_MAX 128         /* longest street name in bytes, incl. terminator      */
 #endif
-#ifndef MM_CACHE_TILES
-#define MM_CACHE_TILES 96       /* tiles a cache can hold at most (any buffer size);
-                                 * about 30 bytes of mm_cache each, at most 254         */
-#endif
-#if MM_CACHE_TILES < 1 || MM_CACHE_TILES > 254
-#error "MM_CACHE_TILES must be 1..254"
-#endif
-/* slots of the cache's lookup table: a power of two, at least twice the tiles */
-#define MM_CACHE_SLOTS (MM_CACHE_TILES <= 16 ? 32 : MM_CACHE_TILES <= 32 ? 64 : \
-                        MM_CACHE_TILES <= 64 ? 128 : MM_CACHE_TILES <= 128 ? 256 : 512)
 #define MM_MAX_TOKENS 255
 #define MM_MAX_SYMBOLS 512
 
@@ -102,6 +92,7 @@ typedef struct {
 
 #define MM_FLAG_ONEWAY 0x01
 #define MM_FLAG_JUNCTIONS 0x02      /* element ends carry a junction marker (routing) */
+#define MM_FLAG_ATTRIBUTES 0x04     /* road pieces carry attributes (mm_piece.attr) */
 #define MM_FLAG_EXTENSIONS 0x10
 #define MM_FLAG_TILE_EXTENTS 0x20   /* the tile index tells how far each tile's roads reach */
 
@@ -177,9 +168,17 @@ int mm_find_places(mm_map *m, const char *name, mm_place *out, int max);
 
 /* ---------------------------------------------------------------- tile decoding
  * Coordinates are file units (2^coord_bits world). Elements arrive in order. */
+/* mm_piece.attr, from OpenStreetMap by the encoder. 0 in files without MM_FLAG_ATTRIBUTES. */
+#define MM_ATTR_ROUNDABOUT 0x01     /* the piece is part of a roundabout */
+#define MM_ATTR_NO_THROUGH 0x02     /* not open to through traffic of cars: private, closed to
+                                     * motor vehicles, or only for those with a goal there */
+#define MM_ATTR_TUNNEL 0x04         /* the piece lies in a tunnel */
+#define MM_ATTR_BITS 4              /* bits of the field in the file; the fourth is reserved */
+
 typedef struct {
     uint8_t cls;
     uint8_t oneway;            /* only meaningful with MM_FLAG_ONEWAY */
+    uint8_t attr;              /* MM_ATTR_...; only with MM_FLAG_ATTRIBUTES */
     int32_t name;              /* -1 = no name */
     int32_t sx, sy;            /* start point */
     uint32_t n_elements;
@@ -224,39 +223,48 @@ int mm_tile_extent(mm_map *m, int32_t tx, int32_t ty, mm_rect *r);
  * tile does not fit, the least recently used tiles are dropped, and a tile larger than the
  * whole buffer is simply decoded directly. Typical need: 5-25 KiB per tile in a city
  * (about 12 bytes per element and 20 per piece); a road graph tile far from the ends of a
- * route search is about 0.5 KiB. */
+ * route search is about 0.5 KiB, a tile of a view zoomed far out (main roads only) less.
+ *
+ * The cache keeps its own tables in the buffer too, so how many tiles it can hold follows
+ * the buffer and not a setting:
+ *   - a lookup table at the start, sized once by mm_cache_init: 2 bytes per 64 to 128 bytes
+ *     of buffer (1.6 to 3.1 %). The cache holds at most half as many tiles as that table
+ *     has slots: one per 128 to 256 bytes of buffer, 16,384 at most
+ *   - one record per tile held (28 bytes, 32 on a 64-bit CPU), taken from the end of the
+ *     cache's part of the buffer as tiles come and given back as they go
+ * A buffer below 64 bytes holds nothing. */
 typedef struct {
-    const mm_map *map;
-    int32_t tx, ty;
-    uint32_t off, len;         /* bytes in the buffer */
-    uint32_t stamp;            /* last use */
-    int8_t max_class;          /* classes decoded */
-    uint8_t kind;              /* 0 = geometry (mm_tile_visit), 1 = road graph (mm_tile_graph) */
-} mm_cache_entry;
-
-typedef struct {
-    uint8_t *buf;
-    uint32_t size, used;
-    mm_cache_entry e[MM_CACHE_TILES];    /* in the order of their data in the buffer */
-    uint16_t n;
+    uint8_t *buf;              /* tile data from here upward; the tiles' records downward from
+                                * buf + size; above that what is lent */
+    uint32_t size, used;       /* bytes of the cache's part; of them tile data */
+    uint16_t *slot;            /* lookup table (in the buffer, below buf) */
+    uint16_t n, n_max;         /* tiles held; most that the lookup table allows */
+    uint16_t slot_mask;        /* slots - 1 */
     uint32_t clock;
     uint32_t hits, misses, fallbacks;    /* statistics */
     uint32_t lent;                       /* bytes lent out (mm_cache_lend) */
-    /* A full cache normally drops just enough of the least recently used tiles for the new
-     * one, so that a view keeps every tile it can. bulk = 1 drops an eighth of the buffer
-     * and of the table at once instead: the tiles that stay are then moved once per many
-     * new tiles, not once per tile. For work that passes through many small tiles; the
+    /* A full cache drops least recently used tiles for a new one: just enough for a large
+     * tile, so that a view keeps every tile it can, and a sixteenth of the buffer and of the
+     * tiles it may hold for a small one, because the tiles that stay are moved each time.
+     * bulk = 1 always drops an eighth: for work that passes through many small tiles; the
      * route search sets it while it runs. */
     uint8_t bulk;
     uint8_t route;                       /* the lent bytes hold a route (mm_route_find) */
-    uint8_t slot[MM_CACHE_SLOTS];        /* hash table: entry index + 1, 0 = free */
+    /* While the renderer draws a frame, the tiles the frame has used are not dropped
+     * (held: those used after the stamp 'hold'). When a tile then finds no room beside
+     * them, nothing more is stored until the frame is done (full): the frame draws the
+     * tiles that fit from the cache and decodes the others directly. */
+    uint8_t held, full;
+    uint32_t hold;
 } mm_cache;
 
-/* buf: any address; the cache uses the 4-byte aligned part of it. Initializing a cache
- * again also gives up a route stored in it (see mm_route_find). */
+/* buf: any address; the cache uses the aligned part of it. Initializing a cache again also
+ * gives up a route stored in it (see mm_route_find). */
 void mm_cache_init(mm_cache *c, void *buf, uint32_t size);
 /* drop all tiles; call after closing or replacing a map. A stored route stays. */
 void mm_cache_clear(mm_cache *c);
+/* bytes free for more tiles; every tile needs its record from them too */
+uint32_t mm_cache_free(const mm_cache *c);
 
 /* Lend the top 'bytes' of the cache buffer to someone else: tiles stored there are dropped,
  * the cache keeps working in the rest. Returns the memory (4-byte aligned) or NULL if bytes
@@ -284,8 +292,8 @@ int mm_tile_visit(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
  * the geometry nor any square roots. Pieces whose connection points all lie outside 'filter'
  * are skipped (cached tiles only). */
 typedef struct {
-    /* a piece starts; return nonzero to skip it */
-    int (*piece)(void *user, uint8_t cls, uint8_t oneway, int32_t sx, int32_t sy);
+    /* a piece starts (attr: MM_ATTR_... as in mm_piece); return nonzero to skip it */
+    int (*piece)(void *user, uint8_t cls, uint8_t oneway, uint8_t attr, int32_t sx, int32_t sy);
     /* next connection point of the piece, 'len' file units of road after the previous one */
     void (*node)(void *user, int32_t x, int32_t y, float len);
     void *user;
@@ -319,6 +327,8 @@ typedef struct {
     uint8_t oneway;            /* 1 = may only be driven in the piece's drawing direction */
     int8_t along;              /* with a direction of travel: 1 = it follows the drawing direction
                                 * of the piece, -1 = it runs against it; 0 = none was given */
+    uint8_t attr;              /* MM_ATTR_... of the road piece (roundabout, no through traffic,
+                                * tunnel); 0 in files without MM_FLAG_ATTRIBUTES */
     float dir_x, dir_y;        /* drawing direction of the road at the point, unit vector
                                 * (x east, y south) */
     int32_t ax, ay, bx, by;    /* connection points before (A) and after (B) the point */
@@ -434,11 +444,9 @@ typedef struct {
 enum {
     MM_FRAME_UNCACHED = 0,         /* no cache given: every tile decoded for every pass */
     MM_FRAME_CACHED = 1,           /* drawn through the cache */
-    MM_FRAME_TOO_MANY_TILES = 2,   /* more tiles than are drawn through a cache (48, or
-                                    * MM_CACHE_TILES if that is less): drawn as without one */
-    MM_FRAME_CACHE_TOO_SMALL = 3   /* the frame's tiles do not fit the cache together: one was
-                                    * dropped and needed again. From there on the frame was
-                                    * drawn as without a cache */
+    MM_FRAME_CACHE_TOO_SMALL = 2   /* the frame's tiles do not fit the cache together: those
+                                    * that fit were drawn from it, the others decoded directly
+                                    * for every pass */
 };
 
 /* what one call of mm_render / mm_render_cached did */

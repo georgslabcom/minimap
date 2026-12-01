@@ -39,6 +39,24 @@ extern "C" {
 #ifndef MM_NAV_ARRIVE_M
 #define MM_NAV_ARRIVE_M 30.0f       /* default of mm_nav_opts.arrive_m */
 #endif
+#ifndef MM_NAV_TURN_DEG
+#define MM_NAV_TURN_DEG 25.0f       /* default of mm_nav_opts.turn_deg */
+#endif
+#ifndef MM_NAV_SLIGHT_DEG
+#define MM_NAV_SLIGHT_DEG 45.0f     /* default of mm_nav_opts.slight_deg */
+#endif
+#ifndef MM_NAV_SHARP_DEG
+#define MM_NAV_SHARP_DEG 120.0f     /* default of mm_nav_opts.sharp_deg */
+#endif
+#ifndef MM_NAV_TURN_MERGE_M
+#define MM_NAV_TURN_MERGE_M 40.0f   /* turns to the same side at junctions no further apart than
+                                     * this are one turn (a corner cut short, a turn across a
+                                     * road with two carriageways), metres */
+#endif
+#ifndef MM_NAV_TURN_LOOK_M
+#define MM_NAV_TURN_LOOK_M 10.0f    /* the route's direction before and after a junction is that
+                                     * of this length of route, metres */
+#endif
 
 /* ---------------------------------------------------------------- a GPS fix */
 typedef struct {
@@ -65,6 +83,16 @@ typedef struct {
                                 * this long, seconds; 0 = MM_NAV_OFF_ROUTE_S (5) */
     float arrive_m;            /* arrived = on the route with at most this much of it left;
                                 * 0 = MM_NAV_ARRIVE_M (30) */
+    /* the next manoeuvre (mm_nav_progress.next). A change takes effect with the next
+     * manoeuvre that is looked for, not with the one already announced. */
+    float turn_deg;            /* the route turns at a junction if its direction changes there
+                                * by this angle or more; 0 = MM_NAV_TURN_DEG (25) */
+    float slight_deg;          /* a turn below this angle is a slight one;
+                                * 0 = MM_NAV_SLIGHT_DEG (45) */
+    float sharp_deg;           /* a turn of this angle or more is a sharp one;
+                                * 0 = MM_NAV_SHARP_DEG (120) */
+    uint16_t skip;             /* manoeuvres that are not wanted: bit n = type n (for example
+                                * 1 << MM_NAV_NAME). The one after is reported instead. */
 } mm_nav_opts;
 
 /* ---------------------------------------------------------------- a position on a road */
@@ -104,8 +132,9 @@ int mm_nav_snap(mm_map *const *maps, int n_maps, const mm_nav_fix *fix, const mm
 
 /* ---------------------------------------------------------------- following a route
  * Where on a stored route (mm_route, from mm_route_find) is the vehicle, how much of the
- * route is left, and has the vehicle left it? Works on the route's points alone: no map,
- * no tile cache, a few route elements per fix.
+ * route is left, what is the next manoeuvre, and has the vehicle left the route? Works on
+ * what the route carries alone (points, roads, junctions): no map, no tile cache, a few
+ * route elements per fix.
  *
  *     mm_nav_route nav;
  *     mm_nav_route_start(&nav, &route);                  after every mm_route_find
@@ -118,6 +147,43 @@ int mm_nav_snap(mm_map *const *maps, int n_maps, const mm_nav_fix *fix, const mm
  *     }
  *
  * The route must stay valid while it is followed (see mm_route). */
+
+/* The next manoeuvre: what the driver has to do next and how far ahead. The driver gives a
+ * type and numbers, no words: the text and its language are the application's, and so is the
+ * decision how far ahead of a manoeuvre it is announced. It needs a map with road attributes
+ * (MM_FLAG_ATTRIBUTES) for roundabouts.
+ *
+ * A manoeuvre is where the route does something at a junction that the road does not make
+ * plain by itself. Where the route follows a road that bends, and at junctions that it
+ * crosses straight on its own road, there is none. */
+#define MM_NAV_NONE 0          /* not known: the route carries no roads (mm_route.road) */
+#define MM_NAV_ARRIVE 1        /* the goal; nothing else is ahead */
+#define MM_NAV_TURN_SLIGHT 2   /* turn at a junction to 'side': by less than slight_deg, */
+#define MM_NAV_TURN 3          /*   by more, */
+#define MM_NAV_TURN_SHARP 4    /*   by sharp_deg or more */
+#define MM_NAV_KEEP 5          /* a fork: keep to 'side'. The route goes nearly straight on, and
+                                * so does another road on the other side; reported where the
+                                * road changes its name or class there, and on ramps */
+#define MM_NAV_EXIT 6          /* leave the motorway or trunk road by the ramp on 'side' */
+#define MM_NAV_JOIN 7          /* the ramp ends: onto the motorway or trunk road */
+#define MM_NAV_ROUNDABOUT 8    /* enter the roundabout and leave it at exit number 'exit'
+                                * (0 = the goal lies on the roundabout) */
+#define MM_NAV_ROUNDABOUT_EXIT 9 /* on the roundabout: leave it at exit number 'exit', counted
+                                * from the vehicle (1 = the next one) */
+#define MM_NAV_NAME 10         /* no turn: the road goes on under another name */
+
+typedef struct {
+    float dist_m;              /* from the vehicle to the manoeuvre, along the route */
+    uint32_t index;            /* the route point where it happens */
+    int32_t name;              /* the road after it: label index (mm_name) in the map file */
+    uint8_t map;               /*   maps[map] of mm_route_find; name -1 = that road has no
+                                *   name. After a roundabout: the road of the exit. */
+    uint8_t type;              /* MM_NAV_ARRIVE ... MM_NAV_NAME */
+    int8_t side;               /* -1 = left, 1 = right, 0 = neither (or not known) */
+    uint8_t exit;              /* roundabouts: the number of the exit */
+    int16_t angle;             /* turns, forks and exits: change of the route's direction at
+                                * the junction, degrees, to the right positive */
+} mm_nav_manoeuvre;
 
 /* the state of following one route; owned by the caller, set up by mm_nav_route_start */
 typedef struct {
@@ -132,6 +198,11 @@ typedef struct {
     uint64_t off_since_ms;     /* time of the first fix of the present run of fixes off the route */
     uint8_t off;               /* 1 = the last fix was off the route */
     uint8_t joined;            /* 1 = a fix has been on the route */
+    uint8_t looked;            /* 1 = 'man' holds */
+    /* the next manoeuvre: looked for once and kept while the position stays in front of it */
+    mm_nav_manoeuvre man;      /* (its dist_m is not used) */
+    uint32_t man_from, man_to; /* it holds while 'seg' lies within these */
+    float man_base;            /* length of the route before point man.index, file units */
 } mm_nav_route;
 
 #define MM_NAV_ON_ROUTE 0x10   /* the fix lies within off_route_m of the route, on a part that
@@ -154,6 +225,9 @@ typedef struct {
                                 * the route does not know how fast each part is) */
     uint8_t flags;             /* MM_NAV_ON_ROUTE, MM_NAV_OFF_ROUTE, MM_NAV_ARRIVED */
     uint64_t time_ms;          /* time of the fix */
+    uint32_t road;             /* the road at that position: its index in mm_route.road (name,
+                                * class, tunnel ...); mm_route.n_road if the route has none */
+    mm_nav_manoeuvre next;     /* the next manoeuvre ahead of that position */
 } mm_nav_progress;
 
 /* Begin to follow a route: at its start, with no fix seen. Measures the length of the route

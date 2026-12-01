@@ -4,6 +4,7 @@
 #include "minimap.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <string.h>
 
 #define MM_PI 3.14159265358979323846
@@ -217,7 +218,7 @@ int mm_open(mm_map *m, const mm_io *io)
     H->off_extensions = le32(h + 60);
     if (H->version != 1)
         return MM_E_VERSION;
-    if (H->flags & 0x0f & ~(MM_FLAG_ONEWAY | MM_FLAG_JUNCTIONS))
+    if (H->flags & 0x0f & ~(MM_FLAG_ONEWAY | MM_FLAG_JUNCTIONS | MM_FLAG_ATTRIBUTES))
         return MM_E_FLAGS;
     if (H->coord_bits < H->tile_level || H->coord_bits > 31 || H->file_size < 64)
         return MM_E_FORMAT;
@@ -1256,6 +1257,7 @@ int mm_tile_decode(mm_map *m, int32_t tx, int32_t ty, int max_class, const mm_ti
     int32_t px = (int32_t)(tx << shift), py = (int32_t)(ty << shift);
     int has_ow = H->flags & MM_FLAG_ONEWAY;
     int has_j = H->flags & MM_FLAG_JUNCTIONS;
+    int has_at = H->flags & MM_FLAG_ATTRIBUTES;
     uint32_t index = 0;
     for (uint32_t r = 0; r < nruns; r++) {
         if (rcls[r] > max_class)
@@ -1266,6 +1268,7 @@ int mm_tile_decode(mm_map *m, int32_t tx, int32_t ty, int max_class, const mm_ti
             py += br_seg(&b, H->k_start);
             p.cls = rcls[r];
             p.oneway = has_ow ? (uint8_t)br_bit(&b) : 0;
+            p.attr = (has_at && br_bit(&b)) ? (uint8_t)br_bits(&b, MM_ATTR_BITS) : 0;
             p.name = br_bit(&b) ? (int32_t)br_bits(&b, H->name_index_bits) : -1;
             p.n_elements = br_eg(&b, H->k_count) + 1;
             p.sx = px;
@@ -1343,7 +1346,7 @@ typedef struct {
     int16_t bx0, by0, bx1, by1;    /* bounding box of the piece incl. arc bulges */
     int16_t sx, sy;
     uint16_t nel;
-    uint8_t cls, oneway;
+    uint8_t cls, flags;            /* flags: bit 0 one-way, above it mm_piece.attr */
 } cpiece;
 
 typedef struct {
@@ -1355,37 +1358,85 @@ typedef struct {
 typedef char cpiece_size_check[(sizeof(cpiece) % 4 == 0) ? 1 : -1];
 typedef char celem_size_check[(sizeof(celem) % 4 == 0) ? 1 : -1];
 
+/* one tile in the cache. The records lie at the end of the cache's part of the buffer,
+ * the first one last (CE), in the order of their data in the buffer. */
+typedef struct {
+    const mm_map *map;
+    int32_t tx, ty;
+    uint32_t off, len;         /* bytes in the buffer */
+    uint32_t stamp;            /* last use */
+    int8_t max_class;          /* classes decoded */
+    uint8_t kind;              /* 0 = geometry (mm_tile_visit), 1 = road graph (mm_tile_graph) */
+} cache_entry;
+
+typedef struct {
+    char c;
+    cache_entry e;
+} cache_entry_align;
+#define CACHE_ALIGN ((uint32_t)offsetof(cache_entry_align, e))    /* 4 or 8 */
+#define CACHE_ENTRY ((uint32_t)sizeof(cache_entry))
+#define CACHE_MAX_SLOTS 32768u               /* a slot holds a record's index + 1 in 16 bits */
+
+/* the end of the records: the end of the cache's part, aligned for them */
+static cache_entry *cache_top(const mm_cache *c)
+{
+    return (cache_entry *)(void *)(c->buf + (c->size & ~(CACHE_ALIGN - 1u)));
+}
+#define CE(c, k) (cache_top(c) - 1 - (k))
+
+/* bytes of tile data and records that fit below a part of 'size' bytes */
+static uint32_t cache_limit(uint32_t size)
+{
+    return size & ~(CACHE_ALIGN - 1u);
+}
+
 void mm_cache_init(mm_cache *c, void *buf, uint32_t size)
 {
     memset(c, 0, sizeof(*c));
-    uintptr_t p = (uintptr_t)buf, a = (p + 3u) & ~(uintptr_t)3u;   /* 4-byte alignment */
-    c->buf = (uint8_t *)a;
-    c->size = size > (uint32_t)(a - p) ? size - (uint32_t)(a - p) : 0;
-    c->size &= ~3u;                           /* so that loans, taken from its end, are aligned */
+    uintptr_t p = (uintptr_t)buf, a = (p + CACHE_ALIGN - 1u) & ~(uintptr_t)(CACHE_ALIGN - 1u);
+    size = size > (uint32_t)(a - p) ? size - (uint32_t)(a - p) : 0;
+    if (size < 64)
+        return;                               /* holds nothing: as without a buffer */
+    uint32_t slots = 4;                       /* a power of two, one per 64 to 128 bytes */
+    while (slots < CACHE_MAX_SLOTS && slots * 2u <= size / 64u)
+        slots *= 2u;
+    c->slot = (uint16_t *)(void *)a;
+    c->slot_mask = (uint16_t)(slots - 1u);
+    c->n_max = (uint16_t)(slots / 2u);        /* at most half full: short lookups */
+    memset(c->slot, 0, slots * sizeof c->slot[0]);
+    c->buf = (uint8_t *)a + slots * sizeof c->slot[0];
+    c->size = (size - slots * (uint32_t)sizeof c->slot[0]) & ~3u;   /* loans, taken from its end, are aligned */
 }
 
 void mm_cache_clear(mm_cache *c)
 {
     c->n = 0;
     c->used = 0;
-    memset(c->slot, 0, sizeof c->slot);
+    if (c->slot)
+        memset(c->slot, 0, ((size_t)c->slot_mask + 1) * sizeof c->slot[0]);
+}
+
+uint32_t mm_cache_free(const mm_cache *c)
+{
+    uint32_t taken = c->used + c->n * CACHE_ENTRY, limit = cache_limit(c->size);
+    return taken < limit ? limit - taken : 0;
 }
 
 /* ---- the table of cached tiles: found through a small hash table (open addressing; at
  * most half full, so a lookup is one or two probes whether the tile is there or not) */
-static uint32_t cache_hash(int32_t tx, int32_t ty, int kind)
+static uint32_t cache_hash(const mm_cache *c, int32_t tx, int32_t ty, int kind)
 {
     uint32_t h = (uint32_t)tx * 0x9E3779B1u + (uint32_t)ty * 0x85EBCA6Bu + (uint32_t)kind;
-    return (h ^ (h >> 15)) & (MM_CACHE_SLOTS - 1);
+    return (h ^ (h >> 15)) & c->slot_mask;
 }
 
 static int cache_find(const mm_cache *c, const mm_map *m, int32_t tx, int32_t ty, int kind)
 {
-    for (uint32_t i = cache_hash(tx, ty, kind);; i = (i + 1) & (MM_CACHE_SLOTS - 1)) {
+    for (uint32_t i = cache_hash(c, tx, ty, kind);; i = (i + 1) & c->slot_mask) {
         int k = c->slot[i];
         if (!k)
             return -1;
-        const mm_cache_entry *e = &c->e[k - 1];
+        const cache_entry *e = CE(c, k - 1);
         if (e->tx == tx && e->ty == ty && e->kind == kind && e->map == m)
             return k - 1;
     }
@@ -1393,10 +1444,10 @@ static int cache_find(const mm_cache *c, const mm_map *m, int32_t tx, int32_t ty
 
 static void cache_index(mm_cache *c, int k)
 {
-    uint32_t i = cache_hash(c->e[k].tx, c->e[k].ty, c->e[k].kind);
+    uint32_t i = cache_hash(c, CE(c, k)->tx, CE(c, k)->ty, CE(c, k)->kind);
     while (c->slot[i])
-        i = (i + 1) & (MM_CACHE_SLOTS - 1);
-    c->slot[i] = (uint8_t)(k + 1);
+        i = (i + 1) & c->slot_mask;
+    c->slot[i] = (uint16_t)(k + 1);
 }
 
 /* remove the entries marked with map == NULL: one pass over the buffer closes all gaps (the
@@ -1406,59 +1457,114 @@ static void cache_compact(mm_cache *c)
     uint32_t used = 0;
     int n = 0;
     for (int k = 0; k < c->n; k++) {
-        mm_cache_entry *e = &c->e[k];
+        cache_entry *e = CE(c, k);
         if (!e->map)
             continue;
         if (e->off != used)
             memmove(c->buf + used, c->buf + e->off, e->len);
         e->off = used;
         used += e->len;
-        c->e[n++] = *e;
+        *CE(c, n) = *e;
+        n++;
     }
     c->n = (uint16_t)n;
     c->used = used;
-    memset(c->slot, 0, sizeof c->slot);
+    memset(c->slot, 0, ((size_t)c->slot_mask + 1) * sizeof c->slot[0]);
     for (int k = 0; k < n; k++)
         cache_index(c, k);
 }
 
 static void cache_remove(mm_cache *c, int i)
 {
-    c->e[i].map = NULL;
+    CE(c, i)->map = NULL;
     cache_compact(c);
 }
 
-/* drop least recently used tiles until at most 'limit' bytes and 'keep' tiles are left */
+/* drop least recently used tiles until their data and records take at most 'limit' bytes
+ * and at most 'keep' tiles are left, or until only tiles held for a frame are left.
+ * One pass over the records picks the CACHE_PICK oldest tiles, so that dropping many costs
+ * a pass per CACHE_PICK tiles and not one per tile. */
+#define CACHE_PICK 16
 static void cache_shrink(mm_cache *c, uint32_t limit, int keep)
 {
-    uint32_t used = c->used;
+    uint32_t used = c->used + c->n * CACHE_ENTRY;
     int live = c->n;
-    if (used <= limit && live <= keep)
-        return;
     while (live && (used > limit || live > keep)) {
-        int lru = -1;
-        for (int k = 0; k < c->n; k++)
-            if (c->e[k].map && (lru < 0 || c->e[k].stamp < c->e[lru].stamp))
-                lru = k;
-        c->e[lru].map = NULL;
-        used -= c->e[lru].len;
-        live--;
+        uint16_t old[CACHE_PICK];             /* oldest first */
+        int n_old = 0;
+        for (int k = 0; k < c->n; k++) {
+            const cache_entry *e = CE(c, k);
+            if (!e->map || (c->held && e->stamp > c->hold))
+                continue;
+            int j;
+            if (n_old < CACHE_PICK)
+                j = n_old++;
+            else if (e->stamp < CE(c, old[CACHE_PICK - 1])->stamp)
+                j = CACHE_PICK - 1;
+            else
+                continue;
+            for (; j > 0 && CE(c, old[j - 1])->stamp > e->stamp; j--)
+                old[j] = old[j - 1];
+            old[j] = (uint16_t)k;
+        }
+        if (!n_old)
+            break;
+        for (int i = 0; i < n_old && (used > limit || live > keep); i++) {
+            CE(c, old[i])->map = NULL;
+            used -= CE(c, old[i])->len + CACHE_ENTRY;
+            live--;
+        }
     }
-    cache_compact(c);
+    if (live != c->n)
+        cache_compact(c);
 }
 
-/* room for one more tile of 'need' bytes (need <= c->size) */
-static void cache_make_room(mm_cache *c, uint32_t need)
+/* Is there a record for one more tile? If so, *room is what is left for its data. */
+static int cache_room(const mm_cache *c, uint32_t *room)
 {
-    uint32_t limit = c->size - need;
-    int keep = MM_CACHE_TILES - 1;
-    if (c->used <= limit && c->n <= keep)
-        return;
-    if (c->bulk) {                            /* see mm_cache.bulk */
-        limit = limit > c->size / 8 ? limit - c->size / 8 : 0;
-        keep -= MM_CACHE_TILES / 8;
+    uint32_t taken = c->used + (c->n + 1u) * CACHE_ENTRY, limit = cache_limit(c->size);
+    *room = taken <= limit ? limit - taken : 0;
+    return c->n < c->n_max && taken <= limit;
+}
+
+/* room for one more tile of 'need' bytes and its record; 0 if there is none: the tile is
+ * larger than the cache, or the tiles held for a frame leave too little.
+ * Dropping tiles moves all tiles behind them, so a full cache frees more than a small tile
+ * asks for: a sixteenth of the buffer and of the tiles it may hold, and the next tiles of
+ * that size find room without moving anything (an eighth with mm_cache.bulk). A tile
+ * larger than that gets just its room, so that a view keeps every tile it can. */
+static int cache_make_room(mm_cache *c, uint32_t need)
+{
+    uint32_t all = cache_limit(c->size);
+    if (all < need + CACHE_ENTRY)
+        return 0;
+    uint32_t limit = all - need - CACHE_ENTRY;
+    int keep = c->n_max - 1;
+    if (c->used + c->n * CACHE_ENTRY <= limit && c->n <= keep)
+        return 1;
+    if (c->bulk && !c->held) {                /* see mm_cache.bulk */
+        cache_shrink(c, limit > c->size / 8 ? limit - c->size / 8 : 0, keep - c->n_max / 8);
+    } else {
+        uint32_t wide = all - c->size / 16;
+        cache_shrink(c, wide < limit ? wide : limit, keep - c->n_max / 16);
     }
-    cache_shrink(c, limit, keep);
+    return c->used + c->n * CACHE_ENTRY <= limit && c->n <= keep;
+}
+
+/* The cache's part of the buffer gets a new size: tiles that no longer fit are dropped, and
+ * the records move to its new end. */
+static void cache_resize(mm_cache *c, uint32_t size)
+{
+    if (size < c->size) {
+        c->held = 0;                          /* a loan goes before a frame's tiles */
+        cache_shrink(c, cache_limit(size), c->n_max);
+    }
+    if (c->n) {
+        const cache_entry *from = cache_top(c) - c->n;
+        c->size = size;
+        memmove(cache_top(c) - c->n, from, c->n * (size_t)CACHE_ENTRY);
+    }
+    c->size = size;
 }
 
 void *mm_cache_lend(mm_cache *c, uint32_t bytes)
@@ -1466,9 +1572,8 @@ void *mm_cache_lend(mm_cache *c, uint32_t bytes)
     bytes = (bytes + 3u) & ~3u;
     if (!c || !bytes || c->lent || bytes > c->size)
         return NULL;
-    c->size -= bytes;
+    cache_resize(c, c->size - bytes);
     c->lent = bytes;
-    cache_shrink(c, c->size, MM_CACHE_TILES);
     return c->buf + c->size;
 }
 
@@ -1477,16 +1582,15 @@ void *mm_cache_relend(mm_cache *c, uint32_t bytes)
     bytes = (bytes + 3u) & ~3u;
     if (!c || !c->lent || !bytes || bytes > c->size + c->lent)
         return NULL;
-    c->size = c->size + c->lent - bytes;
+    cache_resize(c, c->size + c->lent - bytes);
     c->lent = bytes;
-    cache_shrink(c, c->size, MM_CACHE_TILES);
     return c->buf + c->size;
 }
 
 void mm_cache_return(mm_cache *c)
 {
     if (c) {
-        c->size += c->lent;
+        cache_resize(c, c->size + c->lent);
         c->lent = 0;
         c->route = 0;
     }
@@ -1535,7 +1639,7 @@ static int fill_piece(void *user, const mm_piece *p)
         c->sy = c->by0 = c->by1 = (int16_t)y;
         c->nel = (uint16_t)p->n_elements;
         c->cls = p->cls;
-        c->oneway = p->oneway;
+        c->flags = (uint8_t)((p->oneway & 1u) | (unsigned)p->attr << 1);
         f->cur = c;
     }
     return 0;
@@ -1585,7 +1689,7 @@ typedef struct {
     int16_t bx0, by0, bx1, by1;    /* bounding box of the connection points */
     int16_t sx, sy;
     uint16_t nn;
-    uint8_t cls, oneway;
+    uint8_t cls, flags;            /* as in cpiece */
 } gpiece;
 
 typedef struct {
@@ -1631,7 +1735,7 @@ static int gfill_piece(void *user, const mm_piece *p)
         g->sy = g->by0 = g->by1 = (int16_t)y;
         g->nn = 0;
         g->cls = p->cls;
-        g->oneway = p->oneway;
+        g->flags = (uint8_t)((p->oneway & 1u) | (unsigned)p->attr << 1);
         f->cur = g;
     }
     return 0;
@@ -1665,14 +1769,30 @@ static void gfill_element(void *user, const mm_piece *p, const mm_element *e)
     }
 }
 
+/* no room for a tile. While a frame holds its tiles, the frame stops storing here: every
+ * further tile would be decoded once to learn its size and then again to be drawn. */
+static int cache_no_room(mm_cache *c)
+{
+    if (c->held)
+        c->full = 1;
+    return MM_E_LIMIT;
+}
+
 /* decode a tile into the cache; returns the entry index, or an mm_err */
 static int cache_fill(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_class, int kind)
 {
     int shift = m->h.coord_bits - m->h.tile_level;
+    uint32_t off, size;
+    int found = mm_tile_find(m, tx, ty, &off, &size);
+    if (found)
+        return found;                         /* no such tile: nothing to make room for */
     for (int attempt = 0; attempt < 2; attempt++) {
-        cache_make_room(c, 0);                /* a free table entry */
-        cfill f = {c->buf + c->used, c->size - c->used, 0, 0, tx << shift, ty << shift, NULL};
-        gfill g = {c->buf + c->used, c->size - c->used, 0, 0, tx << shift, ty << shift, NULL, 0.0f};
+        if (!cache_make_room(c, 0))           /* a free record */
+            return cache_no_room(c);
+        uint32_t room;
+        int record = cache_room(c, &room);
+        cfill f = {c->buf + c->used, room, 0, 0, tx << shift, ty << shift, NULL};
+        gfill g = {c->buf + c->used, room, 0, 0, tx << shift, ty << shift, NULL, 0.0f};
         mm_tile_cb cb = {fill_piece, fill_element, NULL, &f};
         mm_tile_cb gcb = {gfill_piece, gfill_element, NULL, &g};
         int e = mm_tile_decode(m, tx, ty, max_class, kind ? &gcb : &cb);
@@ -1684,8 +1804,8 @@ static int cache_fill(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cl
             return e;
         if (f.range)
             return MM_E_LIMIT;                /* coordinates too large for the compact form */
-        if (f.need <= f.cap) {
-            mm_cache_entry *n = &c->e[c->n];
+        if (record && f.need <= f.cap) {
+            cache_entry *n = CE(c, c->n);
             n->map = m;
             n->tx = tx;
             n->ty = ty;
@@ -1698,11 +1818,17 @@ static int cache_fill(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cl
             cache_index(c, c->n);
             return c->n++;
         }
-        if (f.need > c->size)
-            return MM_E_LIMIT;                /* larger than the whole buffer */
-        cache_make_room(c, f.need);           /* now its size is known: decode again */
+        if (!cache_make_room(c, f.need))      /* now its size is known: decode again */
+            return cache_no_room(c);          /* larger than the buffer, or than what a frame leaves */
     }
     return MM_E_LIMIT;
+}
+
+/* does the cache hold the tile with at least max_class? */
+static int cache_has(const mm_cache *c, const mm_map *m, int32_t tx, int32_t ty, int max_class, int kind)
+{
+    int i = cache_find(c, m, tx, ty, kind);
+    return i >= 0 && (CE(c, i)->max_class >= max_class || CE(c, i)->max_class >= MM_ROAD);
 }
 
 /* the cache entry of a tile, decoded now if it is not there (or has too few classes):
@@ -1711,13 +1837,17 @@ static int cache_get(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cla
 {
     int i = cache_find(c, m, tx, ty, kind);
     if (i >= 0) {
-        mm_cache_entry *e = &c->e[i];
+        cache_entry *e = CE(c, i);
         if (e->max_class >= max_class || e->max_class >= MM_ROAD) {
             e->stamp = ++c->clock;
             c->hits++;
             return i;
         }
+        if (c->full)
+            return MM_E_LIMIT;
         cache_remove(c, i);                   /* decoded with fewer classes: decode again */
+    } else if (c->full) {
+        return MM_E_LIMIT;                    /* a frame that stores no more tiles */
     }
     i = cache_fill(c, m, tx, ty, max_class, kind);
     if (i >= 0)
@@ -1725,7 +1855,7 @@ static int cache_get(mm_cache *c, mm_map *m, int32_t tx, int32_t ty, int max_cla
     return i;
 }
 
-static void cache_replay(const mm_cache *c, const mm_cache_entry *ce, int max_class,
+static void cache_replay(const mm_cache *c, const cache_entry *ce, int max_class,
                          const mm_rect *flt, const mm_tile_cb *cb)
 {
     const mm_map *m = ce->map;
@@ -1745,7 +1875,8 @@ static void cache_replay(const mm_cache *c, const mm_cache_entry *ce, int max_cl
             continue;
         mm_piece pc;
         pc.cls = cp->cls;
-        pc.oneway = cp->oneway;
+        pc.oneway = cp->flags & 1u;
+        pc.attr = cp->flags >> 1;
         pc.name = cp->name;
         pc.sx = ox + cp->sx;
         pc.sy = oy + cp->sy;
@@ -1779,12 +1910,13 @@ int mm_tile_visit(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
         return mm_tile_decode(m, tx, ty, max_class, cb);
     int r = cache_get(c, m, tx, ty, max_class, 0);
     if (r >= 0) {
-        cache_replay(c, &c->e[r], max_class, filter, cb);
+        cache_replay(c, CE(c, r), max_class, filter, cb);
         return MM_OK;
     }
     if (r == MM_E_LIMIT) {
-        c->fallbacks++;
-        return mm_tile_decode(m, tx, ty, max_class, cb);
+        r = mm_tile_decode(m, tx, ty, max_class, cb);
+        if (r == MM_OK)
+            c->fallbacks++;
     }
     return r;                                 /* MM_E_NOTILE or a real error */
 }
@@ -1800,7 +1932,7 @@ static int gd_piece(void *user, const mm_piece *p)
 {
     gdirect *g = (gdirect *)user;
     g->acc = 0.0f;
-    g->skip = g->cb->piece ? g->cb->piece(g->cb->user, p->cls, p->oneway, p->sx, p->sy) : 0;
+    g->skip = g->cb->piece ? g->cb->piece(g->cb->user, p->cls, p->oneway, p->attr, p->sx, p->sy) : 0;
     return g->skip;
 }
 
@@ -1818,7 +1950,7 @@ static void gd_element(void *user, const mm_piece *p, const mm_element *e)
     }
 }
 
-static void graph_replay(const mm_cache *c, const mm_cache_entry *ce, int max_class,
+static void graph_replay(const mm_cache *c, const cache_entry *ce, int max_class,
                          const mm_rect *flt, const mm_graph_cb *cb)
 {
     const mm_map *m = ce->map;
@@ -1834,7 +1966,7 @@ static void graph_replay(const mm_cache *c, const mm_cache_entry *ce, int max_cl
         if (flt && (ox + gp->bx1 < flt->x0 || ox + gp->bx0 > flt->x1 || oy + gp->by1 < flt->y0 ||
                     oy + gp->by0 > flt->y1))
             continue;
-        if (cb->piece && cb->piece(cb->user, gp->cls, gp->oneway, ox + gp->sx, oy + gp->sy))
+        if (cb->piece && cb->piece(cb->user, gp->cls, gp->flags & 1u, gp->flags >> 1, ox + gp->sx, oy + gp->sy))
             continue;
         if (cb->node)
             for (uint32_t k = 0; k < gp->nn; k++)
@@ -1846,8 +1978,7 @@ int mm_cache_has_graph(const mm_cache *c, const mm_map *m, int32_t tx, int32_t t
 {
     if (!c || !c->buf)
         return 0;
-    int i = cache_find(c, m, tx, ty, 1);
-    return i >= 0 && (c->e[i].max_class >= max_class || c->e[i].max_class >= MM_ROAD);
+    return cache_has(c, m, tx, ty, max_class, 1);
 }
 
 int mm_tile_graph(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
@@ -1859,12 +1990,13 @@ int mm_tile_graph(mm_map *m, mm_cache *c, int32_t tx, int32_t ty, int max_class,
         return mm_tile_decode(m, tx, ty, max_class, &dcb);
     int r = cache_get(c, m, tx, ty, max_class, 1);
     if (r >= 0) {
-        graph_replay(c, &c->e[r], max_class, filter, cb);
+        graph_replay(c, CE(c, r), max_class, filter, cb);
         return MM_OK;
     }
     if (r == MM_E_LIMIT) {
-        c->fallbacks++;
-        return mm_tile_decode(m, tx, ty, max_class, &dcb);
+        r = mm_tile_decode(m, tx, ty, max_class, &dcb);
+        if (r == MM_OK)
+            c->fallbacks++;
     }
     return r;
 }
@@ -1918,7 +2050,7 @@ typedef struct {
     /* the piece being walked */
     uint32_t piece, k;
     int32_t name;
-    uint8_t cls, oneway;
+    uint8_t cls, oneway, attr;
 } snapctx;
 
 static int sn_piece(void *user, const mm_piece *p)
@@ -1927,6 +2059,7 @@ static int sn_piece(void *user, const mm_piece *p)
     c->piece = p->index;
     c->cls = p->cls;
     c->oneway = p->oneway;
+    c->attr = p->attr;
     c->name = p->name;
     c->k = 0;
     /* nonzero = skip the piece: its class is not wanted */
@@ -1962,6 +2095,7 @@ static void sn_try(snapctx *c, float ax, float ay, float bx, float by, float t0,
     s->piece = c->piece;
     s->cls = c->cls;
     s->oneway = c->oneway;
+    s->attr = c->attr;
     s->name = c->name;
     s->element = c->k;
     s->t = t0 + t * (t1 - t0);
@@ -2168,9 +2302,6 @@ static const float base_width[MM_CLASS_COUNT] = {10, 9, 8, 8, 7, 5, 5, 5, 5, 5, 
 static const uint8_t group_lo[] = {10, 5, 4, 3, 2, 1, 0};
 static const uint8_t group_hi[] = {14, 9, 4, 3, 2, 1, 0};
 #define N_GROUPS 7
-
-/* most tiles of one frame that are drawn through the cache */
-#define RENDER_CACHE_TILES (MM_CACHE_TILES < 48 ? MM_CACHE_TILES : 48)
 
 typedef struct {
     mm_map *m;
@@ -2710,46 +2841,6 @@ static void frame_tiles(const mm_map *m, float scale, int64_t wx0, int64_t wy0, 
     f->flt.y1 = (int32_t)((wy1 >> shift) + mg);
 }
 
-/* Does the frame fit a cache: has it at most RENDER_CACHE_TILES tiles to read? Counted are
- * the tiles that exist and that the frame reads (in the view, or a neighbour whose roads
- * reach into it), with the tile index and the extents alone. A map that does not cover the
- * view counts nothing, however many maps are open. Frames whose tile ranges are far too
- * large are not counted through: looking up thousands of tiles costs more than the answer
- * is worth, and such a frame has too many. */
-static int frame_fits_cache(mm_map *const *maps, int n_maps, float scale, int64_t wx0, int64_t wy0,
-                            int64_t wx1, int64_t wy1)
-{
-    int64_t range = 0;
-    for (int mi = 0; mi < n_maps; mi++) {
-        frame_span f;
-        frame_tiles(maps[mi], scale, wx0, wy0, wx1, wy1, &f);
-        if (f.tx1 >= f.tx0 && f.ty1 >= f.ty0)
-            range += (f.tx1 - f.tx0 + 1) * (f.ty1 - f.ty0 + 1);
-    }
-    if (range <= RENDER_CACHE_TILES)
-        return 1;
-    if (range > 8 * RENDER_CACHE_TILES)
-        return 0;
-    int need = 0;
-    for (int mi = 0; mi < n_maps; mi++) {
-        mm_map *m = maps[mi];
-        frame_span f;
-        frame_tiles(m, scale, wx0, wy0, wx1, wy1, &f);
-        for (int64_t ty = f.ty0; ty <= f.ty1; ty++)
-            for (int64_t tx = f.tx0; tx <= f.tx1; tx++) {
-                mm_rect ext;
-                if (mm_tile_extent(m, (int32_t)tx, (int32_t)ty, &ext))
-                    continue;                 /* no such tile */
-                if (m->off_extents && (tx < f.cx0 || tx > f.cx1 || ty < f.cy0 || ty > f.cy1) &&
-                    (ext.x1 < f.flt.x0 || ext.x0 > f.flt.x1 || ext.y1 < f.flt.y0 || ext.y0 > f.flt.y1))
-                    continue;                 /* a neighbour that stays outside */
-                if (++need > RENDER_CACHE_TILES)
-                    return 0;
-            }
-    }
-    return 1;
-}
-
 static uint32_t tile_decodes(mm_map *const *maps, int n_maps)
 {
     uint32_t n = 0;
@@ -2769,7 +2860,19 @@ int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm
         stats = &dummy;
     memset(stats, 0, sizeof(*stats));
     uint32_t before = tile_decodes(maps, n_maps);
+    if (cache && (!cache->buf || !cache->size))
+        cache = NULL;                         /* a cache without memory */
+    if (cache) {                              /* the frame keeps the tiles it uses */
+        cache->hold = cache->clock;
+        cache->held = 1;
+        cache->full = 0;
+    }
     int e = render_frame(maps, n_maps, v, d, mem, stats, cache);
+    if (cache) {
+        if (cache->full && stats->cache == MM_FRAME_CACHED)
+            stats->cache = MM_FRAME_CACHE_TOO_SMALL;
+        cache->held = cache->full = 0;
+    }
     stats->decodes = tile_decodes(maps, n_maps) - before;
     return e;
 }
@@ -2812,18 +2915,8 @@ static int render_frame(mm_map *const *maps, int n_maps, const mm_view *v, const
     int64_t wx0 = (int64_t)r.cx - (int64_t)half_w, wx1 = (int64_t)r.cx + (int64_t)half_w;
     int64_t wy0 = (int64_t)r.cy - (int64_t)half_h, wy1 = (int64_t)r.cy + (int64_t)half_h;
 
-    /* a frame of very many tiles is decoded directly: through the cache it would drop each
-     * tile just before it is needed again. (The cache's table may hold more tiles than
-     * this, for searches with many small ones; a frame that large rarely fits in bytes.) */
-    if (cache && (!cache->buf || !cache->size))
-        cache = NULL;                         /* a cache without memory */
-    if (cache && !frame_fits_cache(maps, n_maps, r.scale, wx0, wy0, wx1, wy1)) {
-        cache = NULL;
-        stats->cache = MM_FRAME_TOO_MANY_TILES;
-    } else if (cache) {
-        stats->cache = MM_FRAME_CACHED;
-    }
-    uint32_t misses0 = cache ? cache->misses + cache->fallbacks : 0;
+    if (cache)
+        stats->cache = MM_FRAME_CACHED;       /* mm_render_cached knows at the end whether all of it */
     int want_labels = mem && d->text && r.mpp < 4.0f && !(d->no_labels & MM_NO_STREET_LABELS);
     int want_places = mem && d->text && !(d->no_labels & MM_NO_PLACE_LABELS);
     int first_lo = -1;                         /* first group drawn: counts the tiles */
@@ -2866,23 +2959,22 @@ static int render_frame(mm_map *const *maps, int n_maps, const mm_view *v, const
                                 continue;
                         }
                         /* with a cache: decode all classes of the frame once, then filter
-                         * (pieces outside the view are skipped without any arithmetic) */
-                        int e = cache ? mm_tile_visit(m, cache, (int32_t)tx, (int32_t)ty, max_class, &f.flt, &cb)
-                                      : mm_tile_decode(m, (int32_t)tx, (int32_t)ty, r.hi, &cb);
+                         * (pieces outside the view are skipped without any arithmetic).
+                         * Once the frame's tiles have filled the cache, a tile that is not
+                         * in it is decoded as without one: the classes of this group only */
+                        int e;
+                        if (cache && (!cache->full || cache_has(cache, m, (int32_t)tx, (int32_t)ty, max_class, 0))) {
+                            e = mm_tile_visit(m, cache, (int32_t)tx, (int32_t)ty, max_class, &f.flt, &cb);
+                        } else {
+                            e = mm_tile_decode(m, (int32_t)tx, (int32_t)ty, r.hi, &cb);
+                            if (cache && e == MM_OK)
+                                cache->fallbacks++;
+                        }
                         if (e == MM_OK) {
                             if (pass == 0 && r.lo == first_lo)
                                 stats->tiles++;
                         } else if (e != MM_E_NOTILE) {
                             return e;
-                        }
-                        /* The first class group reads every tile of the frame once. A tile
-                         * that has to be decoded after that was dropped for another tile of
-                         * this frame (or is larger than the buffer): the cache is too small
-                         * in bytes, and from here on every visit would decode, twice where
-                         * room must be made first. The rest of the frame is drawn without it. */
-                        if (cache && cache->misses + cache->fallbacks - misses0 > stats->tiles) {
-                            cache = NULL;
-                            stats->cache = MM_FRAME_CACHE_TOO_SMALL;
                         }
                     }
             }

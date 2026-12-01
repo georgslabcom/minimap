@@ -82,16 +82,34 @@ mm_render_cached(maps, 1, &view, &draw, &mem, NULL, &cache);
 mm_tile_visit(&map, &cache, tx, ty, MM_ROAD, &area, &callbacks);   /* own lookups */
 ```
 
-Too small a buffer is still correct, only slower: tiles that do not fit are decoded directly,
-and a frame that reads more than 48 tiles (zoomed far out) is drawn without the cache. Only
-tiles that exist and reach the view count for that, however many map files are open. If the
-tiles of a frame do not fit the buffer together, the renderer notices at the first tile it
-has to decode a second time and draws the rest of the frame without the cache. Such a frame
-costs a little more than one without a cache (a few per cent in tile decodes), so the buffer
-should hold the tiles of a view: `mm_render_stats.cache` shows `MM_FRAME_CACHE_TOO_SMALL`
-when it does not.
+The buffer also holds the cache's own tables, so nothing but the buffer's size sets how many
+tiles a cache can keep: a lookup table at its start (2 bytes per 64 to 128 bytes of buffer,
+1.6 to 3.1 % of it) and a record of 28 bytes per tile held (32 on a 64-bit CPU). A cache
+holds at most one tile per 128 to 256 bytes of buffer (half the slots of the lookup table),
+and 16,384 in all. `mm_cache_free()` returns the bytes free for more tiles.
+
+Too small a buffer is still correct, only slower. While a frame is drawn, the cache keeps
+the tiles the frame has used. If the frame's tiles do not fit the buffer together, those
+that fit are drawn from the cache in every pass and the others are decoded directly, as
+without a cache. Such a frame costs about as much as one without a cache when next to
+nothing fits, and less the more fits; `mm_render_stats.cache` shows
+`MM_FRAME_CACHE_TOO_SMALL`.
+
+A frame may read any number of tiles. Zoomed far out it reads hundreds, but only the main
+roads of each are drawn and stored, so they are small. What the tiles of one view take in
+the cache with their records, measured at six places in Germany from open country to the
+Ruhr and Berlin:
+
+| View | Zoom 11 | Zoom 10 | Zoom 9 | Zoom 8 | Zoom 7 |
+|---|---|---|---|---|---|
+| 240 x 280 | 30 to 39 tiles, 9 to 191 KiB | 90 to 136 tiles, 9 to 71 KiB | 359 to 440 tiles, 35 to 186 KiB | 1,200 to 1,326 tiles, 114 to 434 KiB | 3,528 to 4,702 tiles, 357 to 902 KiB |
+| 184 x 74 | 10 to 15 tiles, 4 to 98 KiB | 28 to 41 tiles, 3 to 49 KiB | 105 to 130 tiles, 8 to 79 KiB | 306 to 398 tiles, 29 to 154 KiB | 987 to 1,126 tiles, 94 to 350 KiB |
+
+A cache also needs a slot for every tile: 200 KiB hold 1,024 tiles at most, 1,000 KiB 4,096.
+Zoom 11 is the heaviest per tile: roads down to tertiary are still drawn there; from zoom
+10 outward only motorways to primary roads.
 `mm_render_stats` tells what a frame did: `cache` says whether it was drawn through the cache
-(`MM_FRAME_CACHED`), had too many tiles or found the cache too small, and `decodes` is the
+(`MM_FRAME_CACHED`) or got only a part of its tiles from it, and `decodes` is the
 number of tiles decoded from storage for it. Each `mm_map` counts its decodes in
 `tile_decodes`, also those of searches.
 Call `mm_cache_clear()` after closing or replacing a map.
@@ -146,7 +164,8 @@ int e = mm_snap(maps, n_maps, (int32_t)(wx >> sh), (int32_t)(wy >> sh), radius, 
 
 Position and radius are in file units; one unit is `40075016.686 * cos(lat) / 2^coord_bits`
 metres (0.71 m at 53.5° N with 25 bits). The result `mm_road_pt` gives the point, its squared
-distance, the road's class, name index and one-way flag, the road's direction at the point,
+distance, the road's class, name index, one-way flag and attributes (`attr`: roundabout, no
+through traffic, tunnel, see Lower-level access), the road's direction at the point,
 where the point lies (map, tile, piece, element, fraction) and the connection points before
 and after it with the road lengths to them. `MM_E_NOROAD` if nothing lies within the radius.
 If a tile in reach cannot be read, the call ends with that error: the nearest road might be
@@ -183,10 +202,31 @@ mm_route_release(&route, &cache);               /* route no longer shown: memory
 
 The route takes 12 bytes per point at the top end of the cache buffer, about 2–5 points per
 km (a 610 km route across Germany: 1,186 points, 14 KiB); the cache works with the rest.
+
+Behind its points the route carries what it runs on, for turn directions and for showing
+the road's name:
+
+- `route.road[0 .. n_road-1]`: one entry for every stretch on which name, class and
+  attributes of the road stay the same, with the route point where it begins, the name index
+  and the map file it counts in (`mm_name(maps[road.map], road.name, ...)`), the class and
+  the attributes (roundabout, tunnel, no through traffic). `MM_ROUTE_SAME_NAME` in its
+  `flags` says that the name is that of the road before (only class or attributes changed,
+  or the road goes on in another map file, where its name has another index). 12 bytes each.
+- `MM_ROUTE_JUNCTION(&route, i)`: not 0 if another road leaves at route point `i` besides
+  the one the route goes on with, a road that the search could have taken and that does not
+  lead straight back to the junction before. `MM_ROUTE_JUNCTION_LEFT` and `_RIGHT` mark a
+  fork: such a road leaves within 45 degrees (`mm_route_opts.fork_deg`) of the direction the
+  route takes, on that side of the route; `MM_ROUTE_JUNCTION_PLAIN` is every other junction.
+  Far from start and goal the search looks at main roads only, so a minor road that leaves
+  there does not count. On a roundabout every road counts, whatever its class: the
+  junctions along it are its exits. Two bits per point.
+
+In a city that is about a fifth more memory than the points alone (352 Hamburg routes: 6,495
+roads for 35,576 points), on long routes less.
 A cache holds one route. A new search gives up the old route first, also when it then fails.
 `route.pt` is valid until the next `mm_route_find()` with that cache, `mm_route_release()`
 or `mm_cache_init()`; `mm_cache_clear()` keeps it. If a search ends with `MM_E_LIMIT`, the
-cache was too small: `route.missing_bytes` tells how much room the route's points lacked, and
+cache was too small: `route.missing_bytes` tells how much room the route (points, roads, junctions) lacked, and
 is 0 if the search itself ran out of memory for junctions. `MM_E_NOROAD`: no usable road
 within 300 m (`snap_m`) of start or goal. `MM_E_NOROUTE`: start and goal are not connected
 by the roads the search may use.
@@ -243,18 +283,49 @@ major-roads-only area starts closer (10, 5, 3 km); the all-roads area stays.
 found; a narrowed route can be slower than the best one. Bavaria, 262 routes of 1–40 km
 between random points beside roads: 240 found at the distances asked for, 20 after
 widening, 2 not at all (200 KiB cache). A goal that cannot be reached at all costs the
-extra attempts: up to eight searches that each fill the work memory. Schleswig-Holstein, 60 routes of
+extra attempts: up to eight searches that each fill the work memory.
+`mm_route_opts.max_attempts` sets that number (0 = 8). Each search counts: the first, up to
+two with more work memory, then those with fewer or more roads. With a cache of 200 KiB or
+more, 4 found every test route that 8 found (Hamburg, Bavaria, three states, routes across
+Germany), and the slowest failing request in Hamburg took 346 ms instead of 759 ms on the
+PC. A small cache needs the later searches: Hamburg at 64 KiB finds 327 of 500 requests
+with 4 attempts and 350 with 8. Schleswig-Holstein, 60 routes of
 20–200 km, 200 KiB cache: median 885, largest 1,933 junctions (~42 KiB), one attempt each.
 `mm_route_opts.work_max` limits what the search may borrow.
 `mm_route_opts.weight` (default 1.5, 1 = best route) makes the search narrower: on
 60 long routes in Schleswig-Holstein (20–200 km) 40 % fewer junctions and half the tile reads
 compared with 1, route time median +0 %, 90 % within +0.85 %, worst +6 %.
 Routes across region files work (junctions are matched by coordinates). Without turn
-restrictions, speed limits or access rules.
+restrictions or speed limits.
+
+### Roads without through traffic
+
+A map with attributes marks roads that are not open to through traffic of cars: closed to
+them, private, or only for those with a goal there (`MM_ATTR_NO_THROUGH`). The route uses
+such a road only to leave the place of the start and to reach the goal:
+
+- If the start (or the goal) lies on such a road, the roads of that kind that are connected
+  to it, over such roads alone, are its zone, and the route may use them. All others are
+  left aside as if they were not there, also close to start and goal.
+- A place that can only be reached through such a road would have no route. Then the search
+  is repeated with all of them as roads like any other, and `route.restricted` has
+  `MM_ROUTE_THROUGH`: the route may then pass through such roads anywhere.
+- `route.restricted` also tells whether start or goal lie on such a road
+  (`MM_ROUTE_START_RESTRICTED`, `MM_ROUTE_GOAL_RESTRICTED`). A zone of more than
+  `MM_ROUTE_ZONE` (32) connection points is not listed: there every such road within
+  `near_m` of the start (the goal) may be used (`MM_ROUTE_START_WIDE`, `MM_ROUTE_GOAL_WIDE`;
+  6 of 2,346 groups of such roads in four German states are that large).
+- `mm_route_opts.use_restricted = 1` turns the rule off.
+
+Hamburg, 500 requests between random points, 200 KiB cache, the map with attributes: of 352
+routes 21 take another way than without the rule, on average 92 s longer (416 s at most);
+46 start or end on such a road; 2 are found only by letting all of them in. A map without
+attributes has no such roads, and its routes are as before.
 
 ## Navigation (optional)
 
-`minimap_nav.c` and `minimap_nav.h`: GPS fixes on the roads of the map, and on a route. The module uses only the interface described here. Without it the driver and the route
+`minimap_nav.c` and `minimap_nav.h`: GPS fixes on the roads of the map, and on a route with
+the next manoeuvre (turn, fork, exit, roundabout). The module uses only the interface described here. Without it the driver and the route
 search build and work unchanged: leave the file out, or build with `-DMINIMAP_NAV=OFF`.
 
 ```c
@@ -297,16 +368,18 @@ Cost on the PC: 10 µs per fix from the cache, 190 µs without one (central Hamb
 
 ### Following a route
 
-Where on a stored route is the vehicle, how much is left, and has the vehicle left the route? It works on the route's points alone, without map
-tiles and without the cache.
+Where on a stored route is the vehicle, how much is left, what is the next manoeuvre, and
+has the vehicle left the route? It works on what the route carries alone (points, roads,
+junctions), without map tiles and without the cache.
 
 ```c
-static mm_nav_route nav;                           /* 56 bytes of state, yours */
+static mm_nav_route nav;                           /* 88 bytes of state, yours */
 mm_nav_route_start(&nav, &route);                  /* after every mm_route_find */
 ...
 mm_nav_progress p;                                 /* for every fix */
 mm_nav_route_follow(&nav, &route, &fix, NULL, &p);
 if (p.flags & MM_NAV_ON_ROUTE)  { /* p.lon, p.lat on the route; p.done_m, p.left_m, p.left_s */ }
+/* p.next: the next manoeuvre; p.road: the road the vehicle is on (route.road[p.road]) */
 if (p.flags & MM_NAV_ARRIVED)   { /* at most 30 m of the route are left */ }
 if (p.flags & MM_NAV_OFF_ROUTE) {
     /* the route was left. Where the vehicle is now, and a new route from there: */
@@ -348,6 +421,67 @@ vehicle is more than 25 m from the route for good. With 10 m of noise the progre
 back by more than 5 m at about one fix in eleven: the position is the nearest point of the
 route to each fix, not smoothed. Cost: under 1 µs per fix on the PC.
 
+### The next manoeuvre
+
+Every call of `mm_nav_route_follow` also reports the next manoeuvre ahead of the vehicle,
+`p.next`: what to do, how far ahead, and the road after it. The driver gives a type and
+numbers, no words: the text, its language, and how far ahead a manoeuvre is announced are
+the application's.
+
+```c
+const mm_nav_manoeuvre *m = &p.next;
+char name[MM_NAME_MAX] = "";
+if (m->name >= 0) mm_name(maps[m->map], (uint32_t)m->name, name, sizeof name);
+switch (m->type) {
+case MM_NAV_TURN:       /* "in <m->dist_m> m turn <left if m->side < 0, else right> onto <name>" */ break;
+case MM_NAV_ROUNDABOUT: /* "at the roundabout take exit <m->exit>" */ break;
+...
+}
+```
+
+| `type` | Meaning | Also set |
+|---|---|---|
+| `MM_NAV_TURN_SLIGHT`, `MM_NAV_TURN`, `MM_NAV_TURN_SHARP` | the route turns at a junction: by 25 to 45, 45 to 120, 120 or more degrees | `side`, `angle` |
+| `MM_NAV_KEEP` | a fork: the route goes nearly straight on, and so does another road beside it. Reported where the road changes its name or class there, and on ramps | `side`, `angle` |
+| `MM_NAV_EXIT` | leave the motorway or trunk road by a ramp | `side`, `angle` |
+| `MM_NAV_JOIN` | the ramp ends on a motorway or trunk road | |
+| `MM_NAV_ROUNDABOUT` | enter the roundabout and leave it at exit number `exit` (0: the goal lies on it) | `exit` |
+| `MM_NAV_ROUNDABOUT_EXIT` | on the roundabout: leave at exit `exit`, counted from the vehicle (1 = the next) | `exit` |
+| `MM_NAV_NAME` | no turn: the road goes on under another name | |
+| `MM_NAV_ARRIVE` | the goal; nothing else is ahead | |
+
+`dist_m` is the way to the manoeuvre along the route, `index` its route point, `name` and
+`map` the road after it (after a roundabout: the road of the exit; -1 = it has no name, as
+most ramps), `side` -1 for left and 1 for right, `angle` the change of the route's
+direction in degrees, to the right positive.
+
+- A manoeuvre is where the route does something at a junction that the road does not make
+  plain. There is none where the route follows a road that bends, nor at a junction that
+  it crosses straight on (less than 25 degrees) on its own road.
+- Only the next one is reported. There is no list of all manoeuvres of a route; it follows
+  from `route.road` and `MM_ROUTE_JUNCTION` for whoever wants one.
+- The route's direction before and after a junction is taken over 10 m of route
+  (`MM_NAV_TURN_LOOK_M`). Turns to the same side at junctions up to 40 m apart
+  (`MM_NAV_TURN_MERGE_M`) are one turn: a corner that the map draws in two steps, a
+  left turn across a road with two carriageways.
+- The angles are options: `mm_nav_opts.turn_deg` (25), `slight_deg` (45), `sharp_deg`
+  (120). `mm_nav_opts.skip` leaves types out, bit n for type n: with
+  `1 << MM_NAV_NAME` the next turn is reported, not a change of name before it. In a city
+  names change more often than the route turns (Hamburg, 53 routes, 766 km, per 10 km:
+  7.8 changes of name, 3.6 turns, 1.5 forks, 1.0 slight turns, 0.6 exits, 0.2
+  roundabouts), and `p.road` gives the name of the road the vehicle is on at any time.
+- The side of a fork or an exit is the side away from the other road, which the route
+  search noted (`MM_ROUTE_JUNCTION_LEFT`, `_RIGHT`).
+- Roundabouts need a map with road attributes; on a map without them a roundabout is a
+  row of turns and forks. Exits are counted with every road that leaves the roundabout.
+- A junction is what the route search saw as one: far from start and goal (1.5 km for
+  residential roads) it looks at larger roads only. Where a main road bends there and a
+  minor road goes straight on, nothing is reported; near start and goal the same place
+  is a turn.
+- The manoeuvre is looked for once and kept in the state until the vehicle has passed it:
+  the search walks the route from the vehicle to the manoeuvre, once per manoeuvre, not
+  per fix. Following a 90 km route costs 0.78 µs per fix on the PC with it, 0.75 without.
+
 ## Lower-level access
 
 For your own renderer or your own navigation logic:
@@ -358,6 +492,19 @@ For your own renderer or your own navigation logic:
 `MM_E_FORMAT` if there is no name of that index. `mm_render_stats` (last argument but one of
 the render calls) counts tiles, pieces, lines, labels and tile decodes of a frame.
 
+Every road piece that a tile callback gets (`mm_piece`) has its class, name index, one-way
+flag and `attr`, a set of `MM_ATTR_ROUNDABOUT` (part of a roundabout), `MM_ATTR_NO_THROUGH`
+(not open to through traffic of cars: closed to them, private, or only for those with a goal
+there) and `MM_ATTR_TUNNEL`. They come from OpenStreetMap through the encoder and are in
+maps with the header flag `MM_FLAG_ATTRIBUTES`; in a map without it `attr` is 0. `mm_snap`
+and `mm_nav_snap` report them for the road they found (`mm_road_pt.attr`), and
+`mm_tile_graph()` passes them to its `piece` callback, and a route carries them for every
+road it runs on (`mm_route_road.attr`). The route search keeps out of roads without through
+traffic (see Route search). To the search a roundabout is a one-way road; on a route it is
+the stretch whose junctions are counted as exits (see The next manoeuvre). The tunnel
+attribute is passed on and not used by the driver. A driver before version
+2026-11-30.8 refuses a map with attributes (`MM_E_FLAGS`).
+
 ## Resources
 
 | Item | Size |
@@ -365,186 +512,67 @@ the render calls) counts tiles, pieces, lines, labels and tile decodes of a fram
 | `mm_map` per open file | 1,864 bytes (1,848 on 32-bit CPUs) |
 | `mm_render_mem` (labels, house-number grid) | 1,540 bytes |
 | Stack, deepest paths, 32-bit CPU (ESP32-C6 build, sum of the frames; the port's callbacks come on top) | roads and street names 1.3 KiB plus the arc recursion (0.1 KiB per level, 13 levels at most); house numbers 2.6 KiB, and 3.1 KiB for a number far along one of the rare long road pieces when there is no cache |
-| Code, ESP32-C6 build (`-Os`, riscv32-esp-elf-gcc 15.2, object files) | driver 29,590 bytes, route search 13,479, navigation 4,732; the linker drops functions that are not called |
-| Code on other CPUs (gcc 15.2, object files; driver / route search / navigation) | Cortex-M4, Thumb-2, soft float, `-Os`: 23,804 / 10,817 / 3,622 bytes. x86-64, `-O2`: 43,343 / 19,555 / 6,295 bytes |
-| `mm_cache` (without its buffer) | 3.3 KiB (2.9 KiB on 32-bit CPUs); 1 KiB less with `MM_CACHE_TILES` 64 |
-| Route search context (static, `mm_route_static_size()`) | 3.7 KiB (3.1 KiB on 32-bit CPUs) |
+| Code, ESP32-C6 build (`-Os`, riscv32-esp-elf-gcc 15.2, object files) | driver 29,956 bytes, route search 17,175, navigation 7,758; the linker drops functions that are not called |
+| Code on other CPUs (gcc 15.2, object files; driver / route search / navigation) | Cortex-M4, Thumb-2, soft float, `-Os`: 24,186 / 13,807 / 6,092 bytes. x86-64, `-O2`: 44,881 / 25,738 / 11,375 bytes |
+| `mm_cache` (without its buffer) | 64 bytes (52 on 32-bit CPUs); its tables are in the buffer: the lookup table (1.6 to 3.1 % of the buffer) and 28 bytes per tile held (32 on 64-bit CPUs) |
+| Route search context (static, `mm_route_static_size()`) | 4.0 KiB (3.4 KiB on 32-bit CPUs); 0.26 KiB of it for the two zones of roads without through traffic (`MM_ROUTE_ZONE`, 32 points each) |
 | `mm_snap` | no static memory. Stack on a 32-bit CPU (ESP32-C6 build): 0.7 KiB plus the arc recursion (0.1 KiB per level, 13 levels at most), plus 0.5 KiB without a cache |
-| Navigation module (`minimap_nav.c`) | no static memory; code 4.7 KiB on the ESP32-C6 (3.0 KiB of it for following a route; the linker drops what is not called); `mm_nav_pos` 120 bytes, `mm_nav_fix` 32, `mm_nav_route` 56, `mm_nav_progress` 56 bytes on a 32-bit CPU; stack 0.1 KiB on top of `mm_snap`, 0.5 KiB plus the arc recursion for following a route |
-| A stored route (inside the cache buffer) | 12 bytes per point |
-| Configuration | `MM_READ_BUF` (read window, 64), `MM_MAX_LABELS` (64, at most 255), `MM_NAME_MAX` (128), `MM_CACHE_TILES` (96), `MM_ADDR_POLY` (64), `MM_ADDR_TEXT` (24), `MM_NUMBER_GRID` (512) |
+| Navigation module (`minimap_nav.c`) | no static memory; code 7.6 KiB on the ESP32-C6 (6.2 KiB of it for following a route with its next manoeuvre; the linker drops what is not called); `mm_nav_pos` 120 bytes, `mm_nav_fix` 32, `mm_nav_route` 88, `mm_nav_progress` 80, `mm_nav_opts` 44 bytes on a 32-bit CPU; stack 0.1 KiB on top of `mm_snap`, 0.6 KiB plus the arc recursion for following a route |
+| A stored route (inside the cache buffer) | 12 bytes per point, 12 per road it runs on (a new one where name, class or attributes change), two bits per point for its junctions |
+| Configuration | `MM_READ_BUF` (read window, 64), `MM_MAX_LABELS` (64, at most 255), `MM_NAME_MAX` (128), `MM_ADDR_POLY` (64), `MM_ADDR_TEXT` (24), `MM_NUMBER_GRID` (512) |
 
 Sizes are from the PC (x86-64) unless a line says otherwise.
 
-Render time for a 900 × 700 view of central Hamburg on the PC: 11–21 ms including pixel
-drawing.
+### Speed on the PC
 
-Measured on the ESP32-C6 (160 MHz, no FPU), Schleswig-Holstein map, 184 x 74 view, before the
-cache: decoding 165,000 elements/s, 92-176 ms per frame.
+Render time for a 900 × 700 view of central Hamburg: 11–21 ms including pixel drawing.
+
+Panning zoomed out (zoom 9, 240 x 280 view, about 400 tiles per frame, 16 region files
+open), 100 frames, the driver alone: 96 ms without a cache, 44 ms with a 200 KiB cache.
+
+A route across Germany, Flensburg to Munich, with the 16 state maps open and a 200 KiB
+cache (the emulator's line):
+
+```
+./sdl_demo *.mmap --cache-kb 200
+route 9.32394,54.81588 -> 11.59481,48.17790: 925.7 km, 509 min, 140.4 ms, 3300 junctions (capacity 4778, 100 KiB), 2 attempt(s), 1629 points (19548 bytes kept in the cache)
+```
+
+### Measured on a device
+
+A custom board with an ESP32-C6FH4 (160 MHz, no FPU, 512 kB of RAM, 4 MB of flash) and an
+e-ink display; the map of Schleswig-Holstein (2.4 MB), a 184 x 74 view. Without a cache:
+decoding 165,000 elements/s, 92–176 ms per frame. With 200 kB for the cache, 1–30 ms per
+frame, and a route of 160 km in 0.76 s:
+
+```
+I (2242) minimap: map 'sh': 2496346 bytes, 2124 tiles, 30930 names, opened in 535 us
+I (3482) minimap: bench z12 (22.5 m/px): first frame 28 ms, then 18 ms, 5 tiles, 372 lines
+I (3522) minimap: bench z14 (5.6 m/px): first frame 17 ms, then 9 ms, 1 tiles, 132 lines
+I (3562) minimap: bench z15 (2.8 m/px): first frame 13 ms, then 6 ms, 1 tiles, 62 lines
+I (3592) minimap: bench z16 (1.4 m/px): first frame 3 ms, then 3 ms, 1 tiles, 10 lines
+I (3622) minimap: bench z17 (0.7 m/px): first frame 3 ms, then 3 ms, 1 tiles, 6 lines
+I (3652) minimap: bench z18 (0.4 m/px): first frame 2 ms, then 1 ms, 1 tiles, 0 lines
+I (5762) minimap: bench decode all tiles: 302775 elements in 1804 ms (167810 elements/s)
+route Flensburg to Lübeck
+I (41562) minimap: route 9.43333,54.78330 -> 10.68474,53.86645: 160.1 km, 103 min | search 758 ms: 2129 of 2389 junctions (50 KiB borrowed from the cache), 1 attempt(s), 2014 expanded, 2504 tile visits, 223 tile decodes | 411 points
+```
+
+These device figures are from an earlier version of the driver: the tile cache as it is
+now and the navigation have not been timed on a device.
 
 ## Build and test on the PC
 
+The driver has no build files of its own. The test programs with the checks against the
+Python reader are in [`../tools/validation`](../tools/validation), the emulator is in
+[`../tools/emulator`](../tools/emulator); each has its own build file and README:
+
 ```sh
-mkdir build && cd build && cmake .. && make
-./mm_dump hamburg.mmap > dump.txt          # every tile and name as text
-./mm_render_ppm out.ppm labels.txt 9.99 53.55 16 hamburg.mmap
-./sdl_demo --at 9.9935,53.5525,16.3 hamburg.mmap     # needs SDL2 + SDL2_ttf
+cd ../tools/validation && mkdir build && cd build && cmake .. && make
+../build_check.sh hamburg.mmap                               # warnings, builds, code size, sanitizers
+cd ../../emulator && mkdir build && cd build && cmake .. && make      # needs SDL2 + SDL2_ttf
 ./sdl_demo --route 9.935,53.55,10.03,53.585 hamburg.mmap
-echo "9.935 53.55 10.03 53.585" | ./mm_route_test 200 hamburg.mmap   # cache KiB, maps
-echo "9.999313 53.557388 9.995257 53.558458 114" | ./mm_route_test 200 hamburg.mmap   # 5th value: course at the start
-echo "9.9935 53.5525 10 0" | ./mm_nav_test 200 hamburg.mmap          # fix: lon lat speed course
-./sdl_demo --at 9.9935,53.5525,17.5 --fix 9.9935,53.5525,0,10 hamburg.mmap
-./sdl_demo --fixes ../examples/drive_hamburg.txt --to 9.963328,53.546144 --play-speed 10 hamburg.mmap
-cmake -DMINIMAP_NAV=OFF .. && make         # the driver without the navigation module
 ```
-
-### The emulator
-
-`sdl_demo` uses the driver exactly like the device (memory-mapped map, one static 200 KiB
-cache that also holds the route, a static label buffer). Route results are also printed to
-the terminal. The font is searched in the usual places and with `fc-match`; `--font
-file.ttf` overrides. Without `--at lon,lat,zoom` the view starts where the first map has
-most of its data.
-
-The bar at the top:
-
-- **Line 1, RAM:** the driver's static state with the sizes of this PC build (a 32-bit device
-  needs less, see Resources).
-- **Line 2, cache:** the cache buffer: bytes held by tiles and their number, bytes lent to
-  the route, bytes free. Then how the last frame got its tiles, from `mm_render_stats`:
-  through the cache (tiles decoded for it, tile visits served from RAM), or without it and
-  why (no cache, too many tiles in the frame, cache too small), with the number of tile
-  decodes.
-- **Line 3, the last frame:** the time of `mm_render_cached`, split into the driver's part
-  and the time spent in the emulator's own drawing callbacks (SDL and the font renderer,
-  usually most of it), and what was drawn. All times are of the PC: they compare frames
-  with each other, not with a device.
-- **Line 4:** the route and its search. **Lines 5 and 6** (navigation module): the GPS fix
-  and the drive.
-
-Each line fits a window 1000 pixels wide.
-
-- **Map:** drag = pan, wheel = zoom. Key `l` switches between all labels, places only,
-  streets only and none; `n` house numbers; `c` casing. Place names use larger, bold fonts
-  with a white halo.
-- **Route:** left click = start, right click = goal (keys `s`, `g`, `r` = clear), or
-  `--route lon,lat,lon,lat`.
-- **Other devices:** `--cache-kb n` (tile cache, default 200; it also holds the route),
-  `--route-kb n` (most work memory the route search may borrow from it, default three
-  quarters), `--route-levels near,mid,far` (hierarchy in km, default 1.5,6,20),
-  `--route-weight w` (default 1.5, 1 = best route).
-- **GPS fix** (with the navigation module): `--fix lon,lat,course,speed` or key `f` (fix at
-  the view centre; `,` and `.` turn its course, `x` removes it). The fix is orange with its
-  course, the position `mm_nav_snap` gives it on the road is blue; the fifth line of the bar
-  names the road and tells how it was chosen.
-- **Route from the fix:** `--to lon,lat` (with `--fix`) or key `d` searches the route as a
-  device does while driving: from the fix's position on its road, leaving in the direction
-  of travel. The bar says when the route begins with a turn-around.
-- **A drive:** `--fixes drive.txt` plays a file with one fix per line (`lon lat speed course
-  [time_ms]`, the input format of `mm_nav_test`), each fix at its time; `--play-speed x`
-  for faster, space = pause, Return = next fix, `v` = the view follows. With `--to lon,lat`
-  the drive is followed on its route: the sixth line of the bar shows distance done and left
-  and whether the drive is on the route, and when the route was left a new one is searched
-  from the fix. `--play n` takes the first n fixes at once, for `--snapshot`.
-- **Ready drive:** `examples/drive_hamburg.txt` on the Hamburg map: the vehicle follows its
-  route, misses a turn, gets a new route and arrives (the command is in the file's first
-  lines). Other drives that leave their route can be written with
-  `NAV_DRIVE_FILE=drive.txt python3 ../tools/nav_check.py map.mmap`; it prints the goal for
-  `--to`.
-- **Without a display:** `SDL_VIDEODRIVER=dummy ./sdl_demo --snapshot out.bmp ...` draws one
-  frame, saves it and prints the lines of the bar. `--keys string` presses keys before
-  that, one per frame, and prints the bar for every frame: the letters and signs above,
-  `<` `>` `^` `_` for the arrow keys, `!` for Return. For example `--keys "cc"` draws the
-  same view three times and shows what the second and third frame take from the cache.
-
-### The checks
-
-All four compare the driver with a reference in Python (the reader in `../python`) and
-must report 0 mismatches:
-
-```sh
-MM_DUMP=./mm_dump python3 ../tools/compare_c.py hamburg.mmap
-MM_ROUTE_TEST=./mm_route_test python3 ../tools/route_check.py hamburg.mmap 40 [cache_kb]
-MM_NAV_TEST=./mm_nav_test python3 ../tools/nav_check.py hamburg.mmap [fixes] [drives] [cache_kb]
-MM_PROBE=./mm_probe python3 ../tools/addr_check.py hamburg.mmap [cache_kb] [tx,ty ...]
-```
-
-`compare_c.py` checks `mm_dump` against the Python reader: every tile, piece, element and
-name, with both storage modes and through the tile cache (`MM_DUMP_CACHE_KB=n`).
-`mm_render_ppm` takes `MM_CACHE_KB=n`, `MM_FRAMES=k` and `MM_NODRAW=1` (time the driver
-alone), and prints the tile decodes of the last frame and whether it went through the cache.
-`mm_route_test` reads its options from the environment: `MM_WEIGHT` (search weight),
-`MM_NEAR_M` / `MM_MID_M` / `MM_FAR_M` (hierarchy), `MM_SPEED` (km/h per road class, comma
-separated; 0 = class not used), `MM_UTURN_S`, `MM_START_M` (radius for a start with a
-course), `MM_WORK_KB` (work memory) and `MM_COLD=1` (empty cache before each route). Its
-output line ends with the steps of widening and narrowing of the last attempt.
-
-`route_check.py` runs routes between random junctions and compares their travel time with
-the best possible time and with the same road hierarchy in Python: the hierarchy of the
-search's last attempt, which `mm_route_test` reports as steps of widening and narrowing.
-The times must match, and where the driver finds no route the reference must find none
-either. It then does the same for starts inside a road with a direction of travel, for
-three turn-around costs. One known false alarm in the first part: the driver does not apply
-the hierarchy to the start's own stretch of road, the reference does, so a start junction
-whose minor road runs more than 1.5 km to its next junction is reported as a mismatch with a
-driver time below the reference (1 of 100 routes in Bavaria, none in Hamburg or
-Schleswig-Holstein).
-
-`addr_check.py` compares every house number the driver gives (`mm_probe numbers ... list`)
-with the Python reader's: the same numbers in the same order, with text, street, postcode
-and side equal, the position within 1.5 units and the road direction within 0.02 (a number
-on a vertex of its road may have the direction of either element). It reads the driver's
-output tile by tile, so it needs about 40 MB whatever the map; a large state map takes a
-few minutes, and several at once are too much for a small PC. 0 mismatches on the 9 state
-maps it was run on (Baden-Württemberg, Bavaria, Berlin, Brandenburg, Bremen, Hamburg,
-Hessen, Mecklenburg-Vorpommern, Niedersachsen).
-
-`mm_probe` prints what the driver does with a list of inputs in a form that can be
-compared, long results as hashes: routes (`routes`), all house numbers of a map
-(`numbers`), the line and text calls of views (`frames`, with a check of
-`mm_render_stats` against the callbacks), the street labels of views (`labels`), searches
-and `mm_snap` calls with a storage port that fails at chosen reads (`faults`: the result
-must be the right one or an error), and every name into buffers that are too small
-(`names`). The head of `tools/mm_probe.c` describes inputs, output and options.
-
-```sh
-echo "9.935 53.55 10.03 53.585" | ./mm_probe routes 200 hamburg.mmap
-./mm_probe numbers 0 hamburg.mmap                 # all house numbers: count, hash, result codes
-echo "9.99 53.55 16 240 280" | ./mm_probe frames 200 2 hamburg.mmap
-echo "9.935 53.55 10.03 53.585" | ./mm_probe faults route 200 hamburg.mmap
-./mm_probe faults snap 0 hamburg.mmap && ./mm_probe names hamburg.mmap
-```
-
-`regress.py` is for comparing the driver before and after a change. `run` puts a fixed set
-of inputs through `mm_probe` and writes one result file per job: 3,939 route requests with
-a road at both ends (Bavaria and Hamburg, caches from 16 to 4096 KiB, with a course at the
-start, across three map files), every house number of every state map, and 850 views with
-caches from none to 2 MiB. It also checks the run against itself: frames through a cache
-equal frames without, the statistics equal the callbacks, house numbers do not depend on
-cache or storage port. `compare` tells what differs between two runs; a route that was
-found must be the same route. It expects the 16 state maps of Germany in one folder and
-needs about a minute and a half:
-
-```sh
-MM_PROBE=./mm_probe python3 ../tools/regress.py run before maps/         # with the old driver
-MM_PROBE=./mm_probe python3 ../tools/regress.py run after maps/          # with the new one
-python3 ../tools/regress.py compare before after
-```
-
-`build_check.sh [map.mmap]` is the first step after a change: the three driver files without
-a warning under `-Wall -Wextra -Wpedantic` on gcc and clang, the CMake build with and
-without the navigation module, the code size of the ESP32-C6 build if that compiler is
-installed, and with a map `mm_probe` under the address and undefined-behaviour sanitizers
-on a few routes, frames, house numbers, names and failing reads, with caches down to 3 KiB.
-
-`nav_check.py` checks `mm_nav_test` against a Python reference that tests every road
-element around a fix without shortcuts: every field of the result must agree (0 mismatches
-on Hamburg and Schleswig-Holstein, 3,000 random fixes each). It then runs the simulated
-drives of the table above. Its third part does the same for following a route: a reference
-for single fixes on routes the driver searched (0 mismatches in 1,500 fixes per map), the
-drives of the second table, and drives that leave their route. It fails on a mismatch, when
-a drive without noise is not followed exactly, when a drive with up to 5 m of noise counts
-as having left its route, and when a drive that leaves its route is not reported.
 
 ## What is built, and what is not
 
@@ -554,48 +582,75 @@ Built:
 |---|---|
 | Driver | reads `.mmap` files from flash or memory; draws roads with street labels, place names and house numbers; searches addresses and places; finds the nearest road to a position, also by direction of travel (`mm_snap`) |
 | Route search | fastest route at run time, kept in the tile cache, drawn over the map; can start on the road and in the direction the vehicle travels, with a cost for turning around |
-| Navigation | puts each GPS fix on its road; follows a route: position on it, distance and time left, "left the route", arrival |
+| Route search | a route carries the roads it runs on (name, class, attributes) and its junctions, with the side of a fork's other road; keeps out of roads without through traffic except at start and goal |
+| Navigation | puts each GPS fix on its road; follows a route: position on it, distance and time left, the next manoeuvre (turn, fork, motorway exit and join, roundabout with its exit number, change of name) with its distance, "left the route", arrival |
 | Tools | dumps and renders maps, runs routes and fixes from the command line; four checks against Python references; a probe for comparing the driver before and after a change |
-| Emulator | everything above on the PC, including a drive played from a file of fixes with a new route when the route was left |
+| Emulator | everything above on the PC, including a drive played from a file of fixes with the next manoeuvre in words and a new route when the route was left |
 
 Not built:
 
 | Item | State |
 |---|---|
-| Turn-by-turn instructions | not designed; the route must first carry road names and junctions |
-| A road class per route point | not started; would make the time left right on routes that mix town and motorway |
+| A list of all manoeuvres of a route, spoken or written instructions | not built on purpose: the driver reports the next manoeuvre as a type and numbers; text and language are the application's |
+| Time left by road class | not started; the route knows the class of each of its roads, the time left is still in proportion to the distance |
 | Road closures and traffic jams | evaluated: possible without a change of the map format |
 | Following the road from fix to fix without a route | measured with a prototype and not built, see below |
 | The goal of a route on its road | not started; the goal is put on the nearest road by distance |
-| Turn restrictions, speed limits, access rules | not in the map files |
+| Turn restrictions, speed limits | not in the map files |
+| Using the tunnel attribute | in the map files and on every road of a route; the navigation does not use it (fixes are lost in tunnels) |
+| Exit numbers and destinations of motorway ramps | not in the map files: an exit is "take the exit", without number or destination |
 | Packaging for Arduino / PlatformIO / ESP-IDF | not started |
 
 Known weak spots:
 
-- Corrupt map files are not fully validated on open; a file from the encoder is fine.
+- Damaged map files are not fully guarded against. A file from the encoder is fine, and
+  single damaged header bytes end with an error in all but one case: `max_overhang` is not
+  bounded, and a large value keeps the route search busy for very long. In memory-mapped
+  mode the driver trusts the file size in the header. `mm_check_crc()` finds damage after
+  the header; call it after writing a map.
 - For a start or goal on a loop road (a turning circle) the drawn route can go the long way
   round while its time is that of the short way.
 - With slowly drifting position errors of about 10 m, a drive on its route is now and then
   reported as having left it (26 of 5,224 fixes in the test): the price of the 25 m limit.
 - The time left on a route is in proportion to the distance left.
+- The next manoeuvre:
+  - Only the next one is reported, and a change of the road's name counts as one. In a city
+    names change more often than the route turns, so the next turn is often behind one:
+    `mm_nav_opts.skip` leaves name changes out.
+  - A junction is what the route search saw. Further than 1.5 km from start and goal it
+    does not look at minor roads: where a main road bends there and a minor road goes
+    straight on, nothing is reported, while the same place near start or goal is a turn.
+  - Slip roads of ordinary roads (not of motorways and trunk roads) are turns and forks by
+    their angle: a right turn over a slip road is "keep right" or "turn slightly right".
+  - A fork is reported only where the road's name or class changes or on a ramp. A motorway
+    that splits and keeps its name on the route's branch is not announced.
+  - A route that begins with a turn-around says so in `mm_route.uturn`, not as a manoeuvre.
+  - On a map without road attributes a roundabout is a row of turns and forks.
+  - The rules were checked against a reference and read for a few routes in Hamburg and
+    Schleswig-Holstein; they have not been driven.
 - A street that crosses the border between two map files is labelled once per file: the
   test that keeps a street from being labelled twice within 260 pixels compares name
   indexes, which count within one file. Along state borders about a third of the views
   that show labels of two files have such a pair.
 - A goal that cannot be reached is expensive when much can be reached around it and the cache
   is small: the search tries up to eight times and fills its work memory each time (Hamburg,
-  200 KiB cache: up to 0.7 s on the PC). Most such requests end after a few junctions.
+  200 KiB cache: up to 0.8 s on the PC). Most such requests end after a few junctions.
+  `mm_route_opts.max_attempts` bounds it.
 - About 4 % of test routes between random points beside roads in Hamburg find no route (1 %
   in Bavaria): dead ends behind one-way roads and pieces of road that the map does not
   connect have not been told apart from a hierarchy that is still too narrow.
-- A cache too small for a frame costs slightly more than no cache (see Tile cache).
+- A frame whose tiles do not all fit the cache decodes one tile more than it draws: the
+  first tile without room is decoded once to learn its size. With a cache smaller than a
+  single tile of the view that makes the frame dearer than one without a cache.
 
 Not verified: timing and stack on the real ESP32-C6 for anything of the navigation, and for
 the changes to rendering with several map files; recorded GPS tracks from real drives (all
 navigation tests use simulated fixes); fix rates above 1 Hz; in the emulator the mouse, a
 real window and real-time playback (its keys were pressed without a display, with `--keys`).
 The checks ran on the maps of Hamburg, Schleswig-Holstein and Bavaria; house numbers and
-rendering with all 16 state maps of Germany open.
+rendering with all 16 state maps of Germany open. Roads without through traffic, what a
+route carries and the next manoeuvre were checked on maps with road attributes of Hamburg,
+Bremen, Saarland and Schleswig-Holstein.
 
 Every fix is placed on its own. Following the road from fix to fix (stay on the current road
 or one connected to it until the fix has left it by a set distance for a set time) was

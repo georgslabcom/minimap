@@ -3,8 +3,9 @@
  *
  * Road geometry is handled by mm_snap() of the driver; this module turns a fix into the
  * driver's units, decides whether its course can be trusted, and turns the result back into
- * a position. A route is followed on its own points. Floating point is used a few times per
- * fix and for the few route elements near it, never per road.
+ * a position. A route is followed on its own points, and its next manoeuvre is decided from
+ * what the route carries beside them: its roads and its junctions. Floating point is used a
+ * few times per fix and for the few route elements near it, never per road.
  */
 #include <math.h>
 #include <string.h>
@@ -223,6 +224,271 @@ static int32_t rt_span(const mm_route_pt *pt, uint32_t i)
     return dx > dy ? dx : dy;
 }
 
+/* ---------------------------------------------------------------- the next manoeuvre
+ * What the route carries decides: its roads (name, class, roundabout), its junctions with
+ * the side of a fork's other road, and its own change of direction at a junction. */
+typedef struct { float ox, oy, lx, ly, left; } rt_walk;
+
+/* one more straight bit of the route, up to (x, y) relative to the start of its element */
+static void rt_walk_pt(void *user, float x, float y)
+{
+    rt_walk *w = (rt_walk *)user;
+    if (w->left <= 0.0f)
+        return;
+    x += w->ox;
+    y += w->oy;
+    float dx = x - w->lx, dy = y - w->ly, d = sqrtf(dx * dx + dy * dy);
+    if (d >= w->left) {                        /* the walk ends within this bit */
+        float k = d > 0.0f ? w->left / d : 0.0f;
+        x = w->lx + dx * k;
+        y = w->ly + dy * k;
+        d = w->left;
+    }
+    w->left = d < w->left ? w->left - d : 0.0f;
+    w->lx = x;
+    w->ly = y;
+}
+
+/* Where the route is 'look' file units behind point i (dir 1), or was that far before it
+ * (dir -1), relative to the point: the route's direction at a junction is taken over a
+ * length, because the first bit of a road at a junction is often short and askew. */
+static void rt_look(const mm_route_pt *pt, uint32_t n, uint32_t i, int dir, float look, float *x, float *y)
+{
+    rt_walk w = {0.0f, 0.0f, 0.0f, 0.0f, look};
+    for (uint32_t j = i; w.left > 0.0f && (dir > 0 ? j + 1 < n : j > 0); j = dir > 0 ? j + 1 : j - 1) {
+        const mm_route_pt *a = &pt[j], *b = dir > 0 ? &pt[j + 1] : &pt[j - 1];
+        float s = dir > 0 ? b->s : -a->s;     /* against the route an arc bulges to the other side */
+        float dx = (float)(b->x - a->x), dy = (float)(b->y - a->y);
+        w.ox = (float)(a->x - pt[i].x);
+        w.oy = (float)(a->y - pt[i].y);
+        if (s == 0.0f)
+            rt_walk_pt(&w, dx, dy);
+        else
+            mm_arc_flatten(dx, dy, s, 0.5f, rt_walk_pt, &w);
+    }
+    *x = w.lx;
+    *y = w.ly;
+}
+
+/* the change of the route's direction from before point i to behind point j (i <= j),
+ * degrees, to the right positive */
+static float rt_turn(const mm_route_pt *pt, uint32_t n, uint32_t i, uint32_t j, float look)
+{
+    float ax, ay, bx, by;
+    rt_look(pt, n, i, -1, look, &ax, &ay);    /* it came from a: its direction was -a */
+    rt_look(pt, n, j, 1, look, &bx, &by);
+    float cross = ay * bx - ax * by, dot = -(ax * bx + ay * by);    /* (y points south) */
+    if (cross == 0.0f && dot == 0.0f)
+        return 0.0f;
+    return atan2f(cross, dot) * (float)(180.0 / NAV_PI);
+}
+
+static int is_link(unsigned cls)
+{
+    return cls >= MM_MOTORWAY_LINK && cls <= MM_TERTIARY_LINK;
+}
+
+static int is_fast(unsigned cls)
+{
+    return cls == MM_MOTORWAY || cls == MM_TRUNK;
+}
+
+/* the road of the route's element that ends at point seg: the last one that begins before
+ * that point */
+static uint32_t rt_road(const mm_route *r, uint32_t seg)
+{
+    uint32_t k = 0, hi = r->n_road;
+    while (hi - k > 1) {
+        uint32_t mid = k + (hi - k) / 2;
+        if (r->road[mid].pt < seg)
+            k = mid;
+        else
+            hi = mid;
+    }
+    return k;
+}
+
+/* The angle by which the route turns at point i, 0 if it does not: no junction, less than
+ * 'turn' degrees, or a junction that is another manoeuvre whatever its angle (on a
+ * roundabout, into one, from a motorway onto a ramp). */
+static float rt_turn_at(const mm_route *r, uint32_t i, float look, float turn)
+{
+    if (!MM_ROUTE_JUNCTION(r, i))
+        return 0.0f;
+    const mm_route_road *a = &r->road[rt_road(r, i)];
+    if (a->attr & MM_ATTR_ROUNDABOUT)
+        return 0.0f;
+    if (a + 1 < r->road + r->n_road && a[1].pt == i &&
+        ((a[1].attr & MM_ATTR_ROUNDABOUT) || (is_fast(a->cls) && is_link(a[1].cls))))
+        return 0.0f;
+    float an = rt_turn(r->pt, r->n, i, i, look);
+    return fabsf(an) >= turn ? an : 0.0f;
+}
+
+/* the nearest point after point i (dir 1) or before it (dir -1), within 'reach' file units
+ * of route, at which the route turns, and by how much; 0 = none */
+static uint32_t rt_turn_near(const mm_route *r, uint32_t i, int dir, float reach, float look, float turn, float *an)
+{
+    for (uint32_t j = i; dir > 0 ? j + 2 < r->n : j > 1;) {
+        reach -= rt_length(r->pt, dir > 0 ? j + 1 : j);
+        if (reach < 0.0f)
+            break;
+        j = dir > 0 ? j + 1 : j - 1;
+        *an = rt_turn_at(r, j, look, turn);
+        if (*an != 0.0f)
+            return j;
+    }
+    return 0;
+}
+
+/* Road k of the route is part of a roundabout: the first road after it that is not, which
+ * begins at the point where the route leaves the roundabout (n_road: it ends on it). */
+static uint32_t ring_end(const mm_route *r, uint32_t k)
+{
+    while (k < r->n_road && (r->road[k].attr & MM_ATTR_ROUNDABOUT))
+        k++;
+    return k;
+}
+
+/* the junctions of the route from point a to point b: on a roundabout its exits */
+static unsigned exits(const mm_route *r, uint32_t a, uint32_t b)
+{
+    unsigned c = 0;
+    for (uint32_t i = a; i <= b; i++)
+        c += MM_ROUTE_JUNCTION(r, i) != 0;
+    return c > 255 ? 255 : c;
+}
+
+/* Look for the next manoeuvre ahead of the position (nav->seg, base) and keep it in the
+ * state. look: the length over which a direction is taken, file units. */
+static void rt_next(mm_nav_route *nav, const mm_route *r, const mm_nav_opts *opt, float look, float merge)
+{
+    float turn = opt && opt->turn_deg > 0.0f ? opt->turn_deg : MM_NAV_TURN_DEG;
+    float slight = opt && opt->slight_deg > 0.0f ? opt->slight_deg : MM_NAV_SLIGHT_DEG;
+    float sharp = opt && opt->sharp_deg > 0.0f ? opt->sharp_deg : MM_NAV_SHARP_DEG;
+    unsigned skip = opt ? opt->skip : 0;
+    const mm_route_road *road = r->road;
+    uint32_t n = r->n, nr = r->n_road, seg = nav->seg;
+    mm_nav_manoeuvre *m = &nav->man;
+    memset(m, 0, sizeof *m);
+    m->name = -1;
+    nav->looked = 1;
+    nav->man_from = seg;
+    nav->man_to = n - 1;
+    nav->man_base = nav->total;
+    if (!road || !nr || !r->junction)
+        return;                               /* a route without these: nothing can be said */
+
+    uint32_t k = rt_road(r, seg);             /* the road the vehicle is on */
+    uint32_t at = n - 1, after = nr;          /* nothing on the way: the goal */
+    unsigned type = MM_NAV_ARRIVE, exit = 0;
+    int side = 0;
+    float ang = 0.0f;
+    if (seg && (road[k].attr & MM_ATTR_ROUNDABOUT)) {
+        /* on a roundabout: the exits pass one by one, so this holds for one element */
+        uint32_t j = ring_end(r, k);
+        if (j < nr && !((skip >> MM_NAV_ROUNDABOUT_EXIT) & 1)) {
+            type = MM_NAV_ROUNDABOUT_EXIT;
+            at = road[j].pt;
+            after = j;
+            exit = exits(r, seg, at);
+            nav->man_to = seg;
+        }
+    } else {
+        for (uint32_t i = seg ? seg : 1; i + 1 < n; i++) {
+            while (k + 1 < nr && road[k + 1].pt < i)
+                k++;
+            int chg = k + 1 < nr && road[k + 1].pt == i;      /* another road begins here */
+            unsigned jn = MM_ROUTE_JUNCTION(r, i), t = 0;
+            if (!chg && !jn)
+                continue;
+            const mm_route_road *a = &road[k], *b = chg ? a + 1 : a;
+            uint32_t next = chg ? k + 1 : k, end = i;
+            unsigned ex = 0;
+            int sd = 0;
+            float an = 0.0f;
+            if (b->attr & MM_ATTR_ROUNDABOUT) {
+                /* into a roundabout: one manoeuvre up to the point where the route leaves it */
+                next = ring_end(r, k + 1);
+                end = next < nr ? road[next].pt : n - 1;
+                ex = next < nr ? exits(r, i + 1, end) : 0;
+                t = MM_NAV_ROUNDABOUT;
+            } else {
+                int renamed = chg && !(b->flags & MM_ROUTE_SAME_NAME);
+                float tn = rt_turn_at(r, i, look, turn), qn;
+                uint32_t q;
+                if (tn != 0.0f && (q = rt_turn_near(r, i, -1, merge, look, turn, &qn)) != 0 && (qn < 0.0f) == (tn < 0.0f)) {
+                    /* the route has just turned this way: this junction is the end of that
+                     * turn, which was announced as a whole */
+                    jn = 0;
+                    tn = 0.0f;
+                }
+                if (jn) {
+                    an = rt_turn(r->pt, n, i, i, look);
+                    /* the side: away from a fork's other road, else that of the route's bend */
+                    sd = jn == MM_ROUTE_JUNCTION_LEFT ? 1 : jn == MM_ROUTE_JUNCTION_RIGHT ? -1 : (an > 0.0f) - (an < 0.0f);
+                }
+                if (chg && is_fast(a->cls) && is_link(b->cls)) {
+                    t = MM_NAV_EXIT;
+                } else if (tn != 0.0f) {
+                    /* with the turns to the same side that follow closely: one turn, from
+                     * the direction before the first to the direction after the last */
+                    uint32_t last = i;
+                    while ((q = rt_turn_near(r, last, 1, merge, look, turn, &qn)) != 0 && (qn < 0.0f) == (tn < 0.0f))
+                        last = q;
+                    if (last != i) {
+                        an = rt_turn(r->pt, n, i, last, look);
+                        if ((an < 0.0f) != (tn < 0.0f))       /* more than half a circle */
+                            an = tn < 0.0f ? -180.0f : 180.0f;
+                        next = rt_road(r, last + 1);
+                    }
+                    float aa = fabsf(an);
+                    t = aa < slight ? MM_NAV_TURN_SLIGHT : aa < sharp ? MM_NAV_TURN : MM_NAV_TURN_SHARP;
+                    sd = tn < 0.0f ? -1 : 1;
+                } else if (jn >= MM_ROUTE_JUNCTION_LEFT && ((chg && (renamed || a->cls != b->cls)) || is_link(a->cls))) {
+                    t = MM_NAV_KEEP;
+                } else if (chg && is_link(a->cls) && is_fast(b->cls)) {
+                    t = MM_NAV_JOIN;
+                } else if (renamed && b->name >= 0) {
+                    t = MM_NAV_NAME;
+                }
+                if (t == MM_NAV_JOIN || t == MM_NAV_NAME) {
+                    sd = 0;
+                    an = 0.0f;
+                }
+            }
+            if (t && !((skip >> t) & 1)) {
+                type = t;
+                at = i;
+                after = next;
+                exit = ex;
+                side = sd;
+                ang = an;
+                break;
+            }
+            if (t == MM_NAV_ROUNDABOUT)       /* not wanted: on from where the route leaves it */
+                i = end;
+        }
+    }
+    if ((skip >> type) & 1)                   /* (the goal, not wanted) */
+        return;
+    m->type = (uint8_t)type;
+    m->index = at;
+    m->side = (int8_t)side;
+    m->exit = (uint8_t)exit;
+    m->angle = (int16_t)lroundf(ang);
+    if (after < nr) {
+        m->name = road[after].name;
+        m->map = road[after].map;
+    }
+    if (type != MM_NAV_ROUNDABOUT_EXIT)
+        nav->man_to = at;
+    float base = nav->base;
+    for (uint32_t j = seg ? seg : 1; j <= at; j++)
+        base += rt_length(r->pt, j);
+    nav->man_base = base;
+}
+
 int mm_nav_route_start(mm_nav_route *nav, const mm_route *r)
 {
     memset(nav, 0, sizeof(*nav));
@@ -342,6 +608,15 @@ int mm_nav_route_follow(mm_nav_route *nav, const mm_route *r, const mm_nav_fix *
     out->left_s = r->time_s * (1.0f - part);
     if (on && out->left_m <= arrive_m)
         out->flags |= MM_NAV_ARRIVED;
+
+    /* the next manoeuvre: looked for again when the position has passed it (or lies before
+     * the place it was looked for from) */
+    if (!nav->looked || nav->seg < nav->man_from || nav->seg > nav->man_to)
+        rt_next(nav, r, opt, (float)(MM_NAV_TURN_LOOK_M / f.unit_m), (float)(MM_NAV_TURN_MERGE_M / f.unit_m));
+    out->road = r->road && r->n_road ? rt_road(r, nav->seg) : r->n_road;
+    out->next = nav->man;
+    float ahead = nav->man_base - done;
+    out->next.dist_m = nav->total > 0.0f && ahead > 0.0f ? r->length_m * (ahead / nav->total) : 0.0f;
 
     mm_world_to_lonlat((uint32_t)(f.x + (int32_t)lroundf(p->qx)) << f.sh, (uint32_t)(f.y + (int32_t)lroundf(p->qy)) << f.sh,
                        &out->lon, &out->lat);
