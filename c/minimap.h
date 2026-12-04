@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define MM_DRIVER_VERSION "2026-11-30.14"    /* changes with every driver change */
+#define MM_DRIVER_VERSION "2026-12-03.8"    /* changes with every driver change */
 
 /* ---------------------------------------------------------------- configuration */
 #ifndef MM_READ_BUF
@@ -40,6 +40,14 @@ extern "C" {
 #define MM_ADDR_TEXT 24         /* house number text buffer ("12a", "12-14"); a longer text is
                                  * cut after the last UTF-8 character that fits */
 #endif
+#ifndef MM_MAX_OVERHANG
+#define MM_MAX_OVERHANG 16      /* a map whose road pieces reach further than this many tiles
+                                 * beyond their own is not opened (MM_E_LIMIT): every lookup
+                                 * around a point reads (2 x overhang + 1) squared tiles. The
+                                 * encoder writes 1 for tiles of 2.9 km */
+#endif
+#define MM_ADDR_RANGE 65536     /* a house-number range with this many numbers or more is
+                                 * taken for damage (the German maps: 9,900 at most) */
 #ifndef MM_ADDR_POLY
 #define MM_ADDR_POLY 64         /* element ends of one road piece kept while placing its house
                                  * numbers (16 B each, on the stack). A number further along a
@@ -78,6 +86,11 @@ typedef struct {
     int (*read)(void *user, uint32_t offset, void *buf, uint32_t len);
     void *user;
     const uint8_t *base;   /* memory-mapped file: pointer to byte 0, or NULL */
+    uint32_t size;         /* bytes that can be read: the length of the mapping, of the file
+                            * or of the partition. mm_open then refuses a file whose header
+                            * says it is longer, which a file that was cut short does (a
+                            * download that broke off), instead of reading beyond the end.
+                            * 0 = not known: the header's file size is trusted */
 } mm_io;
 
 /* ---------------------------------------------------------------- file header */
@@ -96,20 +109,26 @@ typedef struct {
 #define MM_FLAG_EXTENSIONS 0x10
 #define MM_FLAG_TILE_EXTENTS 0x20   /* the tile index tells how far each tile's roads reach */
 
-/* one open map file (one region). Size: 1,864 bytes, 1,848 on a 32-bit CPU. */
+/* one open map file (one region). Size: 1,872 bytes, 1,852 on a 32-bit CPU. */
 typedef struct {
     mm_io io;
     mm_header h;
-    char region_id[32];
+    char region_id[32];        /* the name the map was encoded with ("hamburg"), free text */
     uint32_t n_tiles, off_bitmap, off_rank, off_offsets, off_extents;
     /* place names (PLAC section), 0 = none */
     uint32_t plc_bitmap, plc_rank, plc_offsets, plc_search, plc_blobs;
-    uint8_t plc_k, plc_type_bits;
     /* house numbers (ADDR section), 0 = none */
     uint32_t adr_bitmap, adr_rank, adr_offsets, adr_search, adr_blobs, adr_postcodes;
     uint16_t adr_n_postcodes;
     uint8_t adr_pos_shift, adr_pc_bits;
     uint8_t adr_k[10];         /* k_piece k_first k_s k_span k_len k_ppos k_cnt k_cell k_sfxn k_sfxo */
+    uint8_t plc_k, plc_type_bits;   /* (of the place section; here they fill a gap) */
+    char country[3];           /* the country the map lies in, as the encoder was told: ISO
+                                * 3166-1 alpha-2, two capital letters ("DE"). "" = the file
+                                * does not say (CTRY section; files from before 2026-12-03
+                                * have none). For example for the language in which a
+                                * speech engine reads the road names of this map. */
+    uint8_t hmax;              /* (of the name table) */
     /* name table */
     uint32_t tok_base;
     uint16_t n_tokens;
@@ -117,7 +136,6 @@ typedef struct {
     uint16_t n_syms;
     uint16_t sym[MM_MAX_SYMBOLS];
     uint16_t hcount[16], hfirst[16], hoffset[16];
-    uint8_t hmax;
     uint16_t block_size;
     uint32_t n_blocks, off_block_offsets, off_block_data;
     uint32_t tile_decodes;     /* statistics: tiles of this file decoded from storage so far
@@ -378,17 +396,23 @@ int mm_addresses_in_tile(mm_map *m, mm_cache *c, int32_t tx, int32_t ty,
 /* postcode text of an index ("" = none); returns its length or an mm_err */
 int mm_postcode(mm_map *m, uint16_t index, char *out, size_t cap);
 /* search: street name exactly as on the map ("Ratzeburger Allee"), number ("88", "12 A" =
- * "12a"), postcode or NULL. Returns how many were found (up to max are written). */
-int mm_find_address(mm_map *m, mm_cache *c, const char *street, const char *number,
-                    const char *postcode, mm_address *out, int max);
-/* the same, calling cb for every match (e.g. to pick the one nearest to a place) */
+ * "12a"), postcode or NULL. cb is called for every match (e.g. to keep the one nearest to
+ * a place). Returns how many were found, or an mm_err. */
 int mm_search_address(mm_map *m, mm_cache *c, const char *street, const char *number,
                       const char *postcode, void (*cb)(void *user, const mm_address *a), void *user);
 
 /* ---------------------------------------------------------------- rendering */
+#define MM_ZOOM_MIN 0.0f        /* the world is 256 pixels wide */
+#define MM_ZOOM_MAX 32.0f
+
 typedef struct {
-    double lon, lat;           /* view centre */
-    float zoom;                /* web-map zoom (256 px tiles): 16 = ~1.6 m/px at 53.5 N */
+    double lon, lat;           /* view centre. Out of range is taken as the nearest valid
+                                * position, a value that is no number (NaN) as the north-west
+                                * corner of the world: defined, and nothing to draw there */
+    float zoom;                /* web-map zoom (256 px tiles): 16 = ~1.6 m/px at 53.5 N.
+                                * MM_ZOOM_MIN to MM_ZOOM_MAX; outside it, or no number,
+                                * mm_render returns MM_E_LIMIT and mm_route_draw draws
+                                * nothing */
     int16_t width, height;     /* pixels */
     int8_t max_class;          /* -1 = automatic by zoom, else highest class to draw */
 } mm_view;
@@ -449,7 +473,7 @@ enum {
                                     * for every pass */
 };
 
-/* what one call of mm_render / mm_render_cached did */
+/* what one call of mm_render did */
 typedef struct {
     uint32_t tiles;            /* tiles the frame read, each counted once */
     uint32_t pieces;           /* road pieces the draw passes went through (not all are in
@@ -465,15 +489,14 @@ typedef struct {
     uint8_t cache;             /* MM_FRAME_... */
 } mm_render_stats;
 
-/* draw every visible road of all given maps (regions); mem may be NULL (no labels) */
+/* draw every visible road of all given maps (regions); mem may be NULL (no labels), stats
+ * may be NULL. cache: a tile cache, so that tiles are decoded once and redraws and the
+ * passes come from RAM; NULL = none, every tile is decoded from storage for each pass. */
 int mm_render(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
-              mm_render_mem *mem, mm_render_stats *stats);
+              mm_render_mem *mem, mm_render_stats *stats, mm_cache *cache);
 
-/* the same with a tile cache: tiles are decoded once, redraws and the passes come from RAM */
-int mm_render_cached(mm_map *const *maps, int n_maps, const mm_view *v, const mm_draw *d,
-                     mm_render_mem *mem, mm_render_stats *stats, mm_cache *cache);
-
-/* metres per pixel at the view centre, and the class limit used automatically */
+/* metres per pixel at the view centre (a zoom out of range counts as the nearest valid
+ * one), and the class limit used automatically */
 float mm_view_mpp(const mm_view *v);
 int mm_auto_max_class(float mpp);
 

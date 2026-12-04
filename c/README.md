@@ -25,13 +25,37 @@ static int my_read(void *user, uint32_t offset, void *buf, uint32_t len)
 {
     return spi_flash_read(MAP_FLASH_BASE + offset, buf, len);   /* 0 = ok */
 }
-mm_io io = { my_read, NULL, NULL };            /* or: { NULL, NULL, mapped_pointer } */
+mm_io io = { my_read, NULL, NULL, 0 };         /* or: { NULL, NULL, mapped_pointer, mapped_length } */
 static mm_map map;                             /* ~1.8 KiB, provided by you */
 int err = mm_open(&map, &io);                  /* optional: mm_check_crc(&map) */
 ```
 
 With memory-mapped flash (ESP32 `esp_partition_mmap`, STM32 QSPI memory-mapped mode) or a
 map compiled into the firmware, pass the pointer instead of a read function.
+
+The last field is the number of bytes that can be read: the length of the mapping, of the
+file or of the partition. With it `mm_open` refuses a file that is shorter than its header
+says (`MM_E_FORMAT`), for example a download that broke off; without it (0) the header is
+trusted, and a mapped file that was cut short is read beyond its end.
+
+`mm_open` refuses a file whose header or section parameters are out of range
+(`MM_E_FORMAT`: for example a tile grid outside its level or a field width that does not
+fit), so that a damaged header cannot lead the driver's arithmetic astray: the checksum of
+`mm_check_crc` does not cover the header. A tile whose data puts a point further from the
+tile than the header's `max_overhang` allows ends with `MM_E_FORMAT` as well. `MM_E_LIMIT`
+is a map whose road pieces reach more than `MM_MAX_OVERHANG` (16) tiles beyond their own;
+the encoder warns about such a map.
+After `mm_open`, `map.region_id` is the name the map was encoded with (free text:
+"hamburg") and `map.country` the country it lies in, two capital letters after ISO 3166-1
+("DE"), if the encoder was told so (`--country`). It is `""` for a map that does not say,
+as every map encoded before 2026-12-03. An application takes from it what follows from
+the country, for example the language in which a speech engine reads the road names of
+that map. A driver from before reads a map with a country and does not see it.
+
+Whatever else is wrong in a file, a call ends with a result or an error code:
+[`damage_check.py`](../tools/validation) tests that with thousands of damaged copies of a
+map under the sanitizers. What it cannot promise is a right result from a damaged file:
+that is what `mm_check_crc` is for.
 
 **2. Display port** — how the driver draws:
 
@@ -57,8 +81,13 @@ first). Arcs arrive as short lines (≤ 0.5 px error).
 mm_map *maps[] = { &map };                     /* several region files: list them all */
 mm_view view = { 9.99, 53.55, 16.0f, 320, 480, -1 };  /* lon, lat, zoom, width, height, auto classes */
 static mm_render_mem mem;                      /* ~1.5 KiB, for label placement (or NULL) */
-mm_render(maps, 1, &view, &draw, &mem, NULL);
+mm_render(maps, 1, &view, &draw, &mem, NULL, NULL);   /* no statistics, no tile cache */
 ```
+
+The zoom of a view is `MM_ZOOM_MIN` (0) to `MM_ZOOM_MAX` (32); outside that range, or with a
+zoom that is no number (NaN), `mm_render` returns `MM_E_LIMIT`. A position out of range or
+that is no number is taken as a valid one at the edge of the world, also by the route
+search: nothing is drawn or found there, and nothing undefined happens.
 
 Every call that can fail returns an `mm_err`: `MM_OK` is 0, errors are negative.
 `MM_E_LIMIT` always means "a buffer or a compile-time limit is too small", `MM_E_FORMAT`
@@ -78,7 +107,7 @@ pieces outside the view are skipped without arithmetic:
 static uint8_t cache_buf[200 * 1024];          /* any size; ~5-25 KiB per tile in a town */
 static mm_cache cache;
 mm_cache_init(&cache, cache_buf, sizeof cache_buf);
-mm_render_cached(maps, 1, &view, &draw, &mem, NULL, &cache);
+mm_render(maps, 1, &view, &draw, &mem, NULL, &cache);   /* the last argument: the cache */
 mm_tile_visit(&map, &cache, tx, ty, MM_ROAD, &area, &callbacks);   /* own lookups */
 ```
 
@@ -139,14 +168,21 @@ Germany 17 pieces are that long. A number text longer than `MM_ADDR_TEXT - 1` by
 cut after the last whole UTF-8 character that fits. Search:
 
 ```c
-mm_address hit[4];
-int n = mm_find_address(map, &cache, "Ratzeburger Allee", "88", NULL, hit, 4);   /* or a postcode */
+static void on_address(void *user, const mm_address *a)    /* called for every match */
+{
+    *(mm_address *)user = *a;                              /* here: keep the last one */
+}
+
+mm_address hit;
+int n = mm_search_address(map, &cache, "Ratzeburger Allee", "88", NULL, on_address, &hit);   /* or a postcode */
+/* n > 0: hit holds a match */
 ```
 
-The street name must match the map exactly (case-sensitive); numbers compare without spaces
-and case ("12 A" = "12a"). `mm_search_address()` calls back for every match (e.g. to pick the
-one nearest to a place), `mm_addresses_in_tile()` lists a tile's numbers, `mm_postcode()`
-gives the postcode text.
+`mm_search_address()` returns how many matches it found (0 = none) or an error code. The
+callback decides what to keep: one match as here, a list, or the one nearest to a
+place. The street name must match the map exactly (case-sensitive); numbers compare without
+spaces and case ("12 A" = "12a"). `mm_addresses_in_tile()` lists a tile's numbers,
+`mm_postcode()` gives the postcode text.
 
 ## Nearest road
 
@@ -194,7 +230,7 @@ finds stays in the cache buffer until you release it or search again.
 #include "minimap_route.h"
 mm_route route;                                 /* its points live in the cache buffer */
 int e = mm_route_find(maps, n_maps, lon0, lat0, lon1, lat1, NULL, &cache, &route);
-mm_render_cached(maps, n_maps, &view, &draw, &mem, NULL, &cache);
+mm_render(maps, n_maps, &view, &draw, &mem, NULL, &cache);
 mm_route_draw(&route, &view, &draw);            /* line style cls = MM_ROUTE_CLASS */
 ...
 mm_route_release(&route, &cache);               /* route no longer shown: memory back to the cache */
@@ -308,8 +344,15 @@ such a road only to leave the place of the start and to reach the goal:
   to it, over such roads alone, are its zone, and the route may use them. All others are
   left aside as if they were not there, also close to start and goal.
 - A place that can only be reached through such a road would have no route. Then the search
-  is repeated with all of them as roads like any other, and `route.restricted` has
-  `MM_ROUTE_THROUGH`: the route may then pass through such roads anywhere.
+  is repeated with such roads let in everywhere, at a price: outside the zones of start and
+  goal each counts `mm_route_opts.through_cost` times its time (default 10). The route
+  passes through the one it needs and takes no other as a short cut, unless that saves more
+  than this multiple of the time on it. `route.restricted` has `MM_ROUTE_THROUGH`, and
+  `route.time_s` is driving time, without the price. A factor of 1 makes them roads like any
+  other in that search; a high factor makes that search larger, because it looks at
+  everything that is cheaper to reach first. If the work memory does not suffice for it,
+  the search is repeated without the price before it gives roads up
+  (`MM_ROUTE_THROUGH_FREE`): the route counts more than the price.
 - `route.restricted` also tells whether start or goal lie on such a road
   (`MM_ROUTE_START_RESTRICTED`, `MM_ROUTE_GOAL_RESTRICTED`). A zone of more than
   `MM_ROUTE_ZONE` (32) connection points is not listed: there every such road within
@@ -319,8 +362,109 @@ such a road only to leave the place of the start and to reach the goal:
 
 Hamburg, 500 requests between random points, 200 KiB cache, the map with attributes: of 352
 routes 21 take another way than without the rule, on average 92 s longer (416 s at most);
-46 start or end on such a road; 2 are found only by letting all of them in. A map without
-attributes has no such roads, and its routes are as before.
+46 start or end on such a road; 2 are found only by passing through such roads. A map
+without attributes has no such roads, and its routes are as before.
+
+What the price does, on 2,000 requests each between points on roads of Hamburg, Bremen,
+Saarland and Schleswig-Holstein (200 KiB cache): 127 of the 6,753 routes found have to pass
+through such roads. Against the same search with all of them free, 47 of the 127 take
+another way: together they run 102 km on such roads instead of 141 km, for 4 % more
+driving time, and their searches hold 27 % more junctions. One route in Bremen drives
+587 s longer to stay off 1 km of such road: that is what a factor of 10 accepts. No request
+is lost by it, and every other route is the same. Higher factors change little: Hamburg has
+the same routes at 10 and at 1,000, Bremen 80 km instead of 82 km on such roads from 30 on.
+With a 64 KiB cache in Hamburg the same 1,517 requests are found as before; there the
+price is dropped where the search with it does not fit.
+
+### Closed and slow roads
+
+A search can be told which roads are closed and which are slow, for example from traffic
+messages. The route search knows nothing about traffic: it takes a list of road segments
+with a speed, and the application (or the navigation module) makes that list.
+
+```c
+mm_road_pt p;                                    /* the road at a position */
+mm_snap(maps, n, x, y, radius, NULL, &cache, &p);
+
+static mm_route_edge edge[1];
+static mm_route_event event[1];
+edge[0] = (mm_route_edge){p.ax, p.ay, p.bx, p.by, p.la + p.lb, 1};      /* both ways */
+event[0].box.x0 = p.ax < p.bx ? p.ax : p.bx;     /* a box around its connection points */
+event[0].box.x1 = p.ax < p.bx ? p.bx : p.ax;
+event[0].box.y0 = p.ay < p.by ? p.ay : p.by;
+event[0].box.y1 = p.ay < p.by ? p.by : p.ay;
+event[0].first = 0;
+event[0].n = 1;
+event[0].speed_pct = 0;                          /* 0 = closed, 1..99 = that slow */
+
+mm_route_opts opt = {0};
+opt.event = event; opt.n_event = 1;
+opt.edge = edge;   opt.n_edge = 1;
+mm_route_find(maps, n, lon0, lat0, lon1, lat1, &opt, &cache, &route);
+```
+
+- A segment (`mm_route_edge`) is the road between two neighbouring connection points, in
+  the direction from A to B, or in both. `mm_snap` gives the two points and the length for
+  any position on a road. The length belongs to the segment: it tells two roads between
+  the same two points apart.
+- An event (`mm_route_event`) is a run of segments in the list that share a speed: 0 =
+  closed, 1 to 99 = percent of the road's own speed. Its box must hold the connection
+  points of its segments; the search looks for a road only in the events whose box holds
+  both of its ends, so a box around one stretch of road is what keeps the lookup cheap.
+- A closed road is not driven. It is still a road at its junctions: the route's junctions
+  (`MM_ROUTE_JUNCTION`) do not change with it, so the navigation reports the turn away
+  from a closed road as a turn.
+- A slow road is driven if that is still the fastest way. `route.time_s` contains the time
+  it costs, and `route.delay_s` says how much of `time_s` that is.
+- Two cases drive a closed road all the same, at `mm_route_opts.closed_cost` times its time
+  (default 100), so that the route takes as little closed road as it can. `route.closed`
+  says which, and `route.time_s` stays driving time:
+  - The start lies on a closed road with no open way off it, or the goal on one with no
+    open way onto it (`MM_ROUTE_START_CLOSED`, `MM_ROUTE_GOAL_CLOSED`): the roads of that
+    event are driven at the price; every other closed road stays closed. A start or goal
+    at the very end of a closed road is at its junction and not on it.
+  - There is no way at all without a closed road, for example a village behind a closure:
+    the search is repeated once with every closed road at the price
+    (`MM_ROUTE_CLOSED_THROUGH`). It is the same last search that lets roads without
+    through traffic in at their price (see above): one search for both.
+  - `MM_ROUTE_CLOSED_PASSED` is set if the route that was found runs over a closed road.
+- Far from start and goal the search looks at major roads only, and a closed motorway
+  there would have no way round, or a long one. So around a closed road, and around a road
+  at 50 % of its speed or slower (`mm_route_opts.area_pct`), the search takes smaller roads
+  as it does around start and goal: all roads within `near_m` of the event's box, up to
+  tertiary within `mid_m`, up to secondary within `far_m`. `mm_route_opts.event_area`
+  scales these distances there (negative = no smaller roads around events). They cost
+  work memory, the more the more events there are and the longer their boxes; when it
+  runs out, the search goes on without them (`MM_ROUTE_AREAS_OFF` in `route.closed`).
+- The lists are the caller's and are only read while `mm_route_find` runs; the driver
+  keeps nothing of them.
+
+What the smaller roads around events do, with the 16 state maps of Germany open (routes
+between city centres, one motorway segment of the route closed halfway, 1,000 KiB cache):
+
+| Route | open | closed, no smaller roads | closed, with them |
+|---|---|---|---|
+| Hamburg to Bremen, 121 km | 72 min | 99 min, 4,143 junctions | 84 min, 2,597 junctions |
+| Hamburg to Frankfurt, 493 km | 274 min | 289 min, 2,923 junctions | 288 min, 3,154 junctions |
+| Cologne to Berlin, 629 km | 361 min | 353 min, 5,831 junctions | 353 min, 5,998 junctions |
+| Flensburg to Munich, 926 km | 509 min | 524 min, 6,113 junctions | 524 min, 6,363 junctions |
+
+All in one attempt; with 512 KiB the last route takes two, with or without a closure
+nearby. (Cologne to Berlin is faster with the closure: the search with the default weight
+of 1.5 does not always find the fastest route, and the closure pushed it onto a better
+one.) Many slow roads cost more: 50 single segments at 30 % of their speed along Flensburg
+to Munich make the search hold 28,227 junctions instead of 11,232 and take three attempts
+instead of two, for the same route; with 512 KiB it gives the smaller roads up and takes
+four attempts instead of three. One long slow stretch gets a faster route from them in 2
+of 12 cases tried (Hamburg to Bremen, 6 % of the route at 20 %: 87 instead of 99 min), at
+up to 2.7 times the junctions. Inside a city they are dearest: 50 slow segments in 8
+events across Hamburg make 100 routes cost 2.7 times the instructions, for routes that are
+0.2 % faster in all. `area_pct = 1` keeps the smaller roads to closed roads.
+
+What the lookup costs, in instructions of 100 routes across Hamburg (PC): no list +0.1 %
+against the driver before; 50 segments in 8 events along roads +1.2 %, 500 segments in 82
+events +7.5 %. Segments scattered over the whole city, 10 per event, so that every box
+covers the city: +4.8 % with 50 and +50 % with 500.
 
 ## Navigation (optional)
 
@@ -404,6 +548,30 @@ if (p.flags & MM_NAV_OFF_ROUTE) {
 - `left_s` is the route's time in proportion to the length left. The route does not know
   how fast each of its parts is, so on a route that mixes town and motorway it is rough.
 
+**A route of your own.** These calls and `mm_route_draw` read the route's open fields and
+nothing else, so an application may fill an `mm_route` itself, for example with a recorded
+track: all fields zero, then `pt` and `n` (the points in file units, in memory of yours;
+`s` = 0 for straight lines), `coord_bits`, `length_m`, and `time_s` if it is known. Such a
+route is drawn and followed like a searched one, with progress, "left the route" and
+arrival. It has no roads and no junctions, so there is no manoeuvre (`MM_NAV_NONE`) and
+no road name. `mm_route_release` only clears it. `minimap_route.h` has the details.
+
+```c
+static mm_route_pt pts[N];                         /* yours, valid while the route is used */
+uint32_t wx, wy;
+for (i = 0; i < n; i++) {                          /* lon/lat -> file units */
+    mm_lonlat_to_world(lon[i], lat[i], &wx, &wy);
+    pts[i].x = (int32_t)(wx >> (32 - map.h.coord_bits));
+    pts[i].y = (int32_t)(wy >> (32 - map.h.coord_bits));
+    pts[i].s = 0;
+}
+mm_route own;
+memset(&own, 0, sizeof own);
+own.pt = pts; own.n = n; own.coord_bits = map.h.coord_bits;
+own.length_m = track_length_m;                     /* metres; time_s stays 0 if not known */
+mm_nav_route_start(&nav, &own);
+```
+
 Measured on routes the driver searched in Hamburg (10 routes, 73 km, a fix per second at
 50 km/h; Schleswig-Holstein gives the same picture):
 
@@ -482,6 +650,84 @@ direction in degrees, to the right positive.
   the search walks the route from the vehicle to the manoeuvre, once per manoeuvre, not
   per fix. Following a 90 km route costs 0.78 µs per fix on the PC with it, 0.75 without.
 
+### Closed and slow roads from a traffic message
+
+The route search takes closed and slow roads as road segments of this map (see "Closed and
+slow roads" above). A traffic message has them as a line of positions, drawn on another
+map. `mm_nav_match_line` turns one into the other:
+
+```c
+double line[] = { 9.9700, 53.5690,  9.9745, 53.5705,  9.9790, 53.5718 };   /* lon, lat, ... */
+static mm_route_edge edge[500];
+static mm_route_event event[50];
+mm_nav_match_opts mo = {0};
+mo.min_part = 0.0f;                              /* a closure; 0.5 for a slow stretch */
+mm_nav_match res;
+int e = mm_nav_match_line(maps, n, line, 3, &mo, &cache, edge + n_edge, 500 - n_edge, &event[n_event], &res);
+if (e == MM_OK && res.n && res.matched_m > 0.8f * res.line_m) {
+    event[n_event].first = n_edge;               /* the box and the count are filled in */
+    event[n_event].speed_pct = 0;
+    n_edge += event[n_event++].n;
+}
+```
+
+- The line is in the direction of travel that the message is about. The segments come back
+  in that direction only. For a message about both directions, match the line once more
+  with its positions in reverse order: on a road with two carriageways that finds the
+  other one, which a flag on the same segments would not.
+- The line is followed from segment to segment. The next segment is looked for at a few
+  places ahead; it must begin where the last one ended, its far end must lie on the line,
+  and the line must go on along a road that begins there. Roads a little beside the line
+  are tried as well. So a road that only leaves a junction the same way is not taken, nor
+  the other carriageway, nor a road that crosses.
+- `min_part`: how much of its first and last segment the line must cover for them to
+  count. A closure closes its road from junction to junction whatever part of it the line
+  covers; a slow stretch that covers a tenth of a long segment should not slow all of it.
+- `classes` limits the search to road classes, if the message says what kind of road it
+  is about: the cheapest way to keep a line on a motorway off its ramps.
+- `res` tells how good the match is: the length of the line, how much of it runs along the
+  segments found, and the gaps, where two segments in a row do not join. A line that
+  mostly misses the roads of this map is better left out.
+
+How well it works, with lines made from the map itself (60 fastest paths across Hamburg,
+576 km, 3,734 segments): 99.7 % of the segments found and 0.13 % found that are not the
+line's, the same with most points of the line taken out; these are places where two road
+pieces join the same two points along the same way. With the line 3 m beside its roads
+99.4 % and 0.35 %, with 6 m 95.9 % and 2.7 %: two roads that leave a junction a few metres
+apart cannot be told apart by a line that far off. No segment against the line's direction
+in any of these. About 30 µs per segment on the PC (five `mm_snap` calls on average).
+
+### Closed and slow roads on the route ahead
+
+A route is older than the next traffic message. `mm_nav_route_ahead` looks along the route
+that is being followed, from the vehicle on, for the roads of the list:
+
+```c
+mm_nav_ahead ahead;
+mm_nav_route_ahead(&state, &route, event, n_event, edge, n_edge, NULL, &ahead);
+if (ahead.closed_m >= 0 || ahead.delay_s > 120) {
+    /* a closed road ahead, or two minutes of delay: search again from the vehicle, with
+     * the list (mm_route_opts.event, edge) and the position on its road (.start) */
+}
+```
+
+- `closed_m` and `slow_m`: how far along the route the first closed and the first slow
+  road lie ahead (0 = the vehicle is on it, negative = none), with their events;
+  `slow_len_m` and `delay_s`: how much of the route ahead lies on slow roads and what time
+  that adds, from the road classes the route carries and the speeds per class (the last
+  parameter, `NULL` = the defaults of the route search).
+- What to do is the application's. A new search with the list comes back with another way
+  if there is a faster one; if it comes back with the same road through the slow stretch,
+  there is none, and `route.delay_s` says what it costs.
+- It works on the route alone (points and roads), without map or cache: a segment of the
+  list is on the route where the route passes its two connection points one after the
+  other over its length. Call it when the list has changed and every few seconds; it
+  walks the route once.
+- Not seen: an event on the road the route starts on or ends on, between the start (the
+  goal) and the next junction. The route search knows these.
+- `route.left_s` of `mm_nav_route_follow` does not contain a delay that became known after
+  the route was searched: add `delay_s`.
+
 ## Lower-level access
 
 For your own renderer or your own navigation logic:
@@ -509,17 +755,18 @@ attribute is passed on and not used by the driver. A driver before version
 
 | Item | Size |
 |---|---|
-| `mm_map` per open file | 1,864 bytes (1,848 on 32-bit CPUs) |
+| `mm_map` per open file | 1,872 bytes (1,852 on 32-bit CPUs) |
 | `mm_render_mem` (labels, house-number grid) | 1,540 bytes |
 | Stack, deepest paths, 32-bit CPU (ESP32-C6 build, sum of the frames; the port's callbacks come on top) | roads and street names 1.3 KiB plus the arc recursion (0.1 KiB per level, 13 levels at most); house numbers 2.6 KiB, and 3.1 KiB for a number far along one of the rare long road pieces when there is no cache |
-| Code, ESP32-C6 build (`-Os`, riscv32-esp-elf-gcc 15.2, object files) | driver 29,956 bytes, route search 17,175, navigation 7,758; the linker drops functions that are not called |
-| Code on other CPUs (gcc 15.2, object files; driver / route search / navigation) | Cortex-M4, Thumb-2, soft float, `-Os`: 24,186 / 13,807 / 6,092 bytes. x86-64, `-O2`: 44,881 / 25,738 / 11,375 bytes |
+| Code, ESP32-C6 build (`-Os`, riscv32-esp-elf-gcc 15.2, object files) | driver 30,600 bytes, route search 20,778, navigation 13,349; the linker drops functions that are not called |
+| Code on other CPUs (gcc 15.2, object files; driver / route search / navigation) | Cortex-M4, Thumb-2, soft float, `-Os`: 24,715 / 16,643 / 10,591 bytes. x86-64, `-O2`: 45,329 / 31,602 / 22,368 bytes |
 | `mm_cache` (without its buffer) | 64 bytes (52 on 32-bit CPUs); its tables are in the buffer: the lookup table (1.6 to 3.1 % of the buffer) and 28 bytes per tile held (32 on 64-bit CPUs) |
-| Route search context (static, `mm_route_static_size()`) | 4.0 KiB (3.4 KiB on 32-bit CPUs); 0.26 KiB of it for the two zones of roads without through traffic (`MM_ROUTE_ZONE`, 32 points each) |
+| Route search context (static, `mm_route_static_size()`) | 4.1 KiB (3.6 KiB on 32-bit CPUs); 0.26 KiB of it for the two zones of roads without through traffic (`MM_ROUTE_ZONE`, 32 points each) |
 | `mm_snap` | no static memory. Stack on a 32-bit CPU (ESP32-C6 build): 0.7 KiB plus the arc recursion (0.1 KiB per level, 13 levels at most), plus 0.5 KiB without a cache |
-| Navigation module (`minimap_nav.c`) | no static memory; code 7.6 KiB on the ESP32-C6 (6.2 KiB of it for following a route with its next manoeuvre; the linker drops what is not called); `mm_nav_pos` 120 bytes, `mm_nav_fix` 32, `mm_nav_route` 88, `mm_nav_progress` 80, `mm_nav_opts` 44 bytes on a 32-bit CPU; stack 0.1 KiB on top of `mm_snap`, 0.6 KiB plus the arc recursion for following a route |
+| Navigation module (`minimap_nav.c`) | no static memory; code 13.0 KiB on the ESP32-C6 (6.2 KiB of it for following a route with its next manoeuvre, 4.4 KiB for `mm_nav_match_line`, 1.1 KiB for `mm_nav_route_ahead`; the linker drops what is not called); `mm_nav_match_opts` 16 bytes, `mm_nav_match` 12, `mm_nav_ahead` 20; `mm_nav_pos` 120 bytes, `mm_nav_fix` 32, `mm_nav_route` 88, `mm_nav_progress` 80, `mm_nav_opts` 44 bytes on a 32-bit CPU; stack 0.1 KiB on top of `mm_snap`, 0.6 KiB plus the arc recursion for following a route |
+| Closed and slow roads | the caller's lists: 24 bytes per segment (`mm_route_edge`) and 24 per event (`mm_route_event`); nothing in the driver |
 | A stored route (inside the cache buffer) | 12 bytes per point, 12 per road it runs on (a new one where name, class or attributes change), two bits per point for its junctions |
-| Configuration | `MM_READ_BUF` (read window, 64), `MM_MAX_LABELS` (64, at most 255), `MM_NAME_MAX` (128), `MM_ADDR_POLY` (64), `MM_ADDR_TEXT` (24), `MM_NUMBER_GRID` (512) |
+| Configuration | `MM_READ_BUF` (read window, 64), `MM_MAX_LABELS` (64, at most 255), `MM_NAME_MAX` (128), `MM_ADDR_POLY` (64), `MM_ADDR_TEXT` (24), `MM_NUMBER_GRID` (512), `MM_MAX_OVERHANG` (16) |
 
 Sizes are from the PC (x86-64) unless a line says otherwise.
 
@@ -587,18 +834,29 @@ Built:
 | Tools | dumps and renders maps, runs routes and fixes from the command line; four checks against Python references; a probe for comparing the driver before and after a change |
 | Emulator | everything above on the PC, including a drive played from a file of fixes with the next manoeuvre in words and a new route when the route was left |
 
+Used in an application: an Android navigation app has been built around the driver
+(2026-11-30.14), with these six files unchanged and its map logic in C against the public
+headers. It draws the map, searches addresses and places, finds routes, puts GPS fixes on
+the road, follows the route with a new route when it was left, and shows and speaks the
+next manoeuvre, with up to 16 map files open and one cache for everything. No major road
+block appeared. What it does itself because the driver does not: it turns the finished
+picture for a map with the direction of travel up, lists names by their beginning for its
+search field, and leaves changes of name out of the manoeuvres (`mm_nav_opts.skip`).
+
 Not built:
 
 | Item | State |
 |---|---|
 | A list of all manoeuvres of a route, spoken or written instructions | not built on purpose: the driver reports the next manoeuvre as a type and numbers; text and language are the application's |
 | Time left by road class | not started; the route knows the class of each of its roads, the time left is still in proportion to the distance |
-| Road closures and traffic jams | evaluated: possible without a change of the map format |
+| Road closures and traffic jams | in the route search: a list of closed and slow road segments, with a route also from, to and over a closed road where there is no other way, and with smaller roads around them far from start and goal (see "Closed and slow roads"); a traffic message's line of positions onto the road segments (`mm_nav_match_line`); closed and slow roads on the route ahead while it is followed, with the delay (`mm_nav_route_ahead`). Fetching and decoding traffic messages is the application's |
 | Following the road from fix to fix without a route | measured with a prototype and not built, see below |
 | The goal of a route on its road | not started; the goal is put on the nearest road by distance |
 | Turn restrictions, speed limits | not in the map files |
 | Using the tunnel attribute | in the map files and on every road of a route; the navigation does not use it (fixes are lost in tunnels) |
 | Exit numbers and destinations of motorway ramps | not in the map files: an exit is "take the exit", without number or destination |
+| Search by the beginning of a name or with spelling errors; streets without house numbers as a goal | not started: names must match exactly, and the address search knows the streets that have house numbers |
+| Drawing the map turned (direction of travel up) | not started: the driver draws north up |
 | Packaging for Arduino / PlatformIO / ESP-IDF | not started |
 
 Known weak spots:
@@ -613,6 +871,12 @@ Known weak spots:
 - With slowly drifting position errors of about 10 m, a drive on its route is now and then
   reported as having left it (26 of 5,224 fixes in the test): the price of the 25 m limit.
 - The time left on a route is in proportion to the distance left.
+- A route that has to pass through roads without through traffic counts ten times their
+  time for them. That is a weight, not a ban: the route accepts a detour of up to nine
+  times the time of the stretch it stays off, and it still takes another such road as a
+  short cut where that saves more. Which of these roads the place needs is not known to
+  the search. With a small cache the price is dropped when the search with it does not fit
+  the work memory (`MM_ROUTE_THROUGH_FREE`).
 - The next manoeuvre:
   - Only the next one is reported, and a change of the road's name counts as one. In a city
     names change more often than the route turns, so the next turn is often behind one:
@@ -645,7 +909,8 @@ Known weak spots:
 
 Not verified: timing and stack on the real ESP32-C6 for anything of the navigation, and for
 the changes to rendering with several map files; recorded GPS tracks from real drives (all
-navigation tests use simulated fixes); fix rates above 1 Hz; in the emulator the mouse, a
+navigation tests use simulated fixes; the Android app can record real ones, none are in the
+checks yet); fix rates above 1 Hz; in the emulator the mouse, a
 real window and real-time playback (its keys were pressed without a display, with `--keys`).
 The checks ran on the maps of Hamburg, Schleswig-Holstein and Bavaria; house numbers and
 rendering with all 16 state maps of Germany open. Roads without through traffic, what a

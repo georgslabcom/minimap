@@ -250,6 +250,81 @@ int mm_nav_route_start(mm_nav_route *nav, const mm_route *r);
 int mm_nav_route_follow(mm_nav_route *nav, const mm_route *r, const mm_nav_fix *fix,
                         const mm_nav_opts *opt, mm_nav_progress *out);
 
+/* ---------------------------------------------------------------- closed and slow roads
+ * The route search takes closed and slow roads as road segments of this map (mm_route_event,
+ * mm_route_edge in minimap_route.h). A traffic message has them as a line of positions,
+ * drawn on another map. These functions are the way from one to the other. */
+#define MM_NAV_MATCH_RADIUS_M 30.0f /* default of mm_nav_match_opts.radius_m */
+
+typedef struct {
+    float radius_m;            /* a road is taken for the line's if it lies within this
+                                * distance of it; 0 = MM_NAV_MATCH_RADIUS_M */
+    float max_angle;           /* and runs within this angle of the line, in its direction
+                                * (a one-way road only in its own); 0 = MM_NAV_MAX_ANGLE */
+    uint16_t classes;          /* road classes to look at, bit n = class n: the kind of road
+                                * the message is about, if it says; 0 = all */
+    float min_part;            /* The line's first and last segment are taken if the line
+                                * covers at least this part of their length. 0 = any part:
+                                * right for a closure, which closes its road from junction
+                                * to junction. 0.5 fits a slow stretch. */
+} mm_nav_match_opts;
+
+typedef struct {
+    float line_m;              /* length of the line */
+    float matched_m;           /* how much of it runs along the segments found */
+    uint16_t n;                /* segments found (more than max_edge: the list was too short) */
+    uint16_t gaps;             /* places where two segments in a row do not share a
+                                * connection point: a part of the line found no road */
+} mm_nav_match;
+
+/* The road segments along a line: lonlat holds n_pts positions as lon, lat pairs, in the
+ * direction of travel that the message is about. The line is followed from segment to
+ * segment, one mm_snap per segment where line and roads agree, in the line's direction, so
+ * that the other carriageway and crossing roads are not taken.
+ *
+ * edge receives up to max_edge segments in the order of travel, each from its first
+ * connection point to its second (both = 0). For a message about both directions, match the
+ * line once more with its positions in reverse order: on a road with two carriageways that
+ * finds the other one. ev (may be NULL) gets the box around the segments and their number;
+ * its 'first' and 'speed_pct' are the caller's to set. res (may be NULL) tells how good the
+ * match is: a message whose line runs mostly beside the roads of this map is better left out.
+ *
+ * maps: all with the same coord_bits. opt may be NULL. Tiles are read through the cache if
+ * one is given. Returns MM_OK (also when no road was found: res->n is 0), MM_E_LIMIT (more
+ * than max_edge segments: the first max_edge are in edge), MM_E_FORMAT or a storage error. */
+int mm_nav_match_line(mm_map *const *maps, int n_maps, const double *lonlat, int n_pts,
+                      const mm_nav_match_opts *opt, mm_cache *cache,
+                      mm_route_edge *edge, int max_edge, mm_route_event *ev, mm_nav_match *res);
+
+/* What lies on the route ahead of the vehicle: the closed and the slow roads of a list that
+ * is newer than the route. */
+typedef struct {
+    float closed_m;            /* along the route from the vehicle to the first closed road
+                                * ahead (0 = the vehicle is on it); negative = none */
+    float slow_m;              /* the same for the first slow road ahead; negative = none */
+    float slow_len_m;          /* how much of the route ahead lies on slow roads */
+    float delay_s;             /* the time that these add to the route ahead */
+    uint16_t closed_event;     /* the event of that closed road, its index in ev */
+    uint16_t slow_event;       /* the event of that first slow road */
+} mm_nav_ahead;
+
+/* Look along the route from the position that mm_nav_route_follow found last. An
+ * application calls this when its list of closed and slow roads has changed, and every few
+ * seconds while it follows a route; it decides itself what to do then, for example to
+ * search again from the vehicle (mm_route_find with mm_route_opts.start and the list) when
+ * a road ahead is closed or the delay is large. A new search that comes back with the same
+ * road through the slow stretch has found no faster way round.
+ *
+ * Works on the route's points and roads alone: no map, no tile cache. A segment of the list
+ * is on the route where the route passes its two connection points one after the other
+ * over its length. Not seen: an event on the road that the route starts on or ends on,
+ * between the start (the goal) and the next junction; the route search itself knows it.
+ * speed_kmh: per road class as in mm_route_opts, NULL = the defaults; for delay_s.
+ * Returns MM_OK, or MM_E_NOROUTE if r holds no route or nav follows another one. */
+int mm_nav_route_ahead(const mm_nav_route *nav, const mm_route *r,
+                       const mm_route_event *ev, int n_ev, const mm_route_edge *edge, int n_edge,
+                       const uint8_t *speed_kmh, mm_nav_ahead *out);
+
 #ifdef __cplusplus
 }
 #endif

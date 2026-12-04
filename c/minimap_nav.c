@@ -626,3 +626,414 @@ int mm_nav_route_follow(mm_nav_route *nav, const mm_route *r, const mm_nav_fix *
     out->time_ms = fix->time_ms;
     return MM_OK;
 }
+
+/* ---------------------------------------------------------------- a line onto the roads */
+#define MATCH_EPS_M 2.0f           /* a road that the line only touches at an end is not the line's */
+#define MATCH_GAP_M 20.0f          /* step along the line where it finds no road */
+#define MATCH_STEPS 100000         /* most steps along one line */
+/* How far behind the end of a segment the next one is looked for, metres. Far first: two
+ * roads that leave a junction side by side (a slip road begins along its road) have parted
+ * there, and the nearer one is the line's. Closer for the roads that are shorter. */
+static const float match_probe_m[] = {45.0f, 20.0f, 8.0f, 2.0f, 0.7f};
+/* beside the line: where the nearest road is not the line's, the next one to the left or to
+ * the right may be (a line a few metres off its road, at a fork) */
+static const float match_side_m[] = {0.0f, 10.0f, -10.0f};
+
+/* a position on the line: on its part from point i to point i + 1 */
+typedef struct {
+    const double *ll;
+    int n_pts, sh, i;
+    int32_t ax, ay;                /* point i, file units */
+    float dx, dy, len;             /* direction (unit vector) and length of the part */
+    float t;                       /* distance from point i */
+    float s;                       /* distance from the start of the line */
+} mline;
+
+static void ml_part(mline *m)
+{
+    uint32_t wx, wy;
+    mm_lonlat_to_world(m->ll[2 * m->i], m->ll[2 * m->i + 1], &wx, &wy);
+    m->ax = (int32_t)(wx >> m->sh);
+    m->ay = (int32_t)(wy >> m->sh);
+    mm_lonlat_to_world(m->ll[2 * m->i + 2], m->ll[2 * m->i + 3], &wx, &wy);
+    float dx = (float)((int32_t)(wx >> m->sh) - m->ax), dy = (float)((int32_t)(wy >> m->sh) - m->ay);
+    m->len = sqrtf(dx * dx + dy * dy);
+    if (m->len > 0.0f) {                       /* (a part without length keeps the direction before it) */
+        m->dx = dx / m->len;
+        m->dy = dy / m->len;
+    }
+    m->t = 0.0f;
+}
+
+/* forward by d; 0 = the end of the line is reached */
+static int ml_move(mline *m, float d)
+{
+    for (;;) {
+        float rest = m->len - m->t;
+        if (d < rest) {
+            m->t += d;
+            m->s += d;
+            return 1;
+        }
+        d -= rest;
+        m->s += rest;
+        m->t = m->len;
+        if (m->i + 2 >= m->n_pts)
+            return 0;
+        m->i++;
+        ml_part(m);
+    }
+}
+
+/* How near the line comes to (x, y) between the position m and 'reach' further on.
+ * *at: how far from m that nearest point lies. */
+static float ml_near(const mline *m, float reach, int32_t x, int32_t y, float *at)
+{
+    mline p = *m;
+    float best = -1.0f, done = 0.0f;
+    *at = 0.0f;
+    for (;;) {
+        float hi = p.len - p.t < reach - done ? p.len : p.t + (reach - done);
+        float px = (float)(x - p.ax), py = (float)(y - p.ay);
+        float u = px * p.dx + py * p.dy;       /* the point's place along this part */
+        u = u < p.t ? p.t : (u > hi ? hi : u);
+        float ex = px - p.dx * u, ey = py - p.dy * u, d = ex * ex + ey * ey;
+        if (best < 0.0f || d < best) {
+            best = d;
+            *at = done + (u - p.t);
+        }
+        done += hi - p.t;
+        if (done >= reach || p.i + 2 >= p.n_pts)
+            break;
+        p.i++;
+        ml_part(&p);
+    }
+    return sqrtf(best);
+}
+
+/* a road segment under the line, in the line's direction */
+typedef struct {
+    int32_t ax, ay, bx, by;        /* from A to B */
+    float len, rem;                /* its length; what is left of it from the place it was found */
+    uint8_t cls;
+} mseg;
+
+typedef struct {
+    mm_map *const *maps;
+    int n_maps;
+    mm_cache *cache;
+    mm_snap_opts so;
+    float radius;
+    int err;
+} mctx;
+
+/* the segment under the position p, or 'side' units to the right of it: 1 = there is one
+ * within the radius */
+static int match_at(mctx *c, const mline *p, float side, uint16_t classes, mseg *g)
+{
+    mm_road_pt rp;
+    c->so.classes = classes;
+    c->so.dir_x = p->dx;
+    c->so.dir_y = p->dy;
+    int e = mm_snap(c->maps, c->n_maps, p->ax + (int32_t)lroundf(p->dx * p->t - p->dy * side),
+                    p->ay + (int32_t)lroundf(p->dy * p->t + p->dx * side), c->radius, &c->so, c->cache, &rp);
+    if (e) {
+        if (e != MM_E_NOROAD)
+            c->err = e;
+        return 0;
+    }
+    int fw = rp.along >= 0;
+    g->ax = fw ? rp.ax : rp.bx;
+    g->ay = fw ? rp.ay : rp.by;
+    g->bx = fw ? rp.bx : rp.ax;
+    g->by = fw ? rp.by : rp.ay;
+    g->len = rp.la + rp.lb;
+    g->rem = fw ? rp.lb : rp.la;
+    g->cls = rp.cls;
+    return 1;
+}
+
+static int same_seg(const mseg *a, const mseg *b)
+{
+    return a->ax == b->ax && a->ay == b->ay && a->bx == b->bx && a->by == b->by && fabsf(a->len - b->len) <= 0.01f * b->len + 2.0f;
+}
+
+/* Does the line go on along a road that begins where g ends? p: the line where it passes
+ * that end. A road that only leaves the last junction the same way as the line's does not
+ * lead to the roads the line runs on next. 1 = yes, or nothing there says no. */
+static int match_goes_on(mctx *c, const mline *p, float total, float unit_m, uint16_t classes, const mseg *g)
+{
+    static const float ahead_m[] = {2.0f, 20.0f};
+    int seen = 0;
+    for (int k = 0; k < 2 && !c->err; k++) {
+        mline r = *p;
+        mseg q;
+        if (r.s + ahead_m[k] / unit_m >= total)
+            break;
+        ml_move(&r, ahead_m[k] / unit_m);
+        if (!match_at(c, &r, 0.0f, classes, &q))
+            continue;
+        if (same_seg(&q, g) || (q.ax == g->bx && q.ay == g->by))
+            return 1;
+        seen = 1;
+    }
+    return !seen;
+}
+
+/* How much of a first or last segment of the length len must lie under the line: the part
+ * asked for, and in any case more than the line touches of a road that only begins or ends
+ * where the line does. */
+static float match_need(float min_part, float len, float eps)
+{
+    float need = min_part * len, touch = 2.0f * eps < 0.5f * len ? 2.0f * eps : 0.5f * len;
+    return need > touch ? need : touch;
+}
+
+int mm_nav_match_line(mm_map *const *maps, int n_maps, const double *lonlat, int n_pts,
+                      const mm_nav_match_opts *opt, mm_cache *cache,
+                      mm_route_edge *edge, int max_edge, mm_route_event *ev, mm_nav_match *res)
+{
+    mm_nav_match out = {0.0f, 0.0f, 0, 0};
+    int n = 0;                                 /* segments found; the first max_edge are stored */
+    mctx c;
+    memset(&c, 0, sizeof c);
+    if (ev)
+        ev->n = 0;
+    if (n_pts >= 2 && n_maps > 0 && lonlat) {
+        int bits = maps[0]->h.coord_bits;
+        if (bits < 1 || bits > 31)
+            return MM_E_FORMAT;
+        for (int i = 0; i < n_pts; i++)        /* outside the projection, or not numbers */
+            if (!(lonlat[2 * i + 1] > -85.0 && lonlat[2 * i + 1] < 85.0) || !(lonlat[2 * i] >= -180.0 && lonlat[2 * i] <= 180.0))
+                return MM_E_NOROAD;
+        float unit_m = (float)(NAV_EARTH_M * cos(lonlat[1] * NAV_PI / 180.0) / (double)(1u << bits));
+        float angle = opt && opt->max_angle > 0.0f ? opt->max_angle : MM_NAV_MAX_ANGLE;
+        float eps = MATCH_EPS_M / unit_m, min_part = opt ? opt->min_part : 0.0f;
+        uint16_t classes = opt ? opt->classes : 0;
+        c.maps = maps;
+        c.n_maps = n_maps;
+        c.cache = cache;
+        c.radius = (opt && opt->radius_m > 0.0f ? opt->radius_m : MM_NAV_MATCH_RADIUS_M) / unit_m;
+        c.so.dir_cos = cosf((angle < 90.0f ? angle : 90.0f) * (float)(NAV_PI / 180.0));
+        mline m;
+        memset(&m, 0, sizeof m);
+        m.ll = lonlat;
+        m.n_pts = n_pts;
+        m.sh = 32 - bits;
+        m.dx = 1.0f;
+        ml_part(&m);
+        mline end = m;                         /* the length of the line */
+        ml_move(&end, 1e30f);
+        float total = end.s;
+        mseg last;                             /* the segment the line is on, if 'have' */
+        int have = 0;
+        for (int step = 0; total - m.s > eps && !c.err; step++) {
+            if (step >= MATCH_STEPS) {
+                c.err = MM_E_LIMIT;
+                break;
+            }
+            /* The next segment: looked for at several places ahead. It must begin where the
+             * last one ends, and the line must pass its far end, unless the line ends on it:
+             * near a junction the nearest road is often one that only leaves it the same
+             * way. Failing that, the road found furthest ahead is taken, with a gap. */
+            mseg g, loose;
+            memset(&g, 0, sizeof g);           /* (set whenever they are read: 'got', 'any') */
+            memset(&loose, 0, sizeof loose);
+            float at = 0.0f;                   /* from m to where the line passes the end of g */
+            float loose_d = 0.0f, still_d = 0.0f;   /* from m to where 'loose' was found; to the end of 'last' */
+            int got = 0, any = 0, on = 0;      /* got: 1 = it fits, 2 = and the line goes on from it */
+            const unsigned n_probe = sizeof match_probe_m / sizeof match_probe_m[0];
+            for (unsigned j = 0; j < n_probe && got < 2 && !c.err; j++) {
+                /* without a segment to go on from (the start of the line, or behind a part
+                 * without roads) the nearest place first: nothing may be skipped there */
+                unsigned k = have ? j : n_probe - 1 - j;
+                float d = match_probe_m[k] / unit_m;
+                if (m.s + d >= total) {
+                    if (k + 1 < n_probe)
+                        continue;
+                    d = 0.5f * (total - m.s);  /* (the line ends before the nearest probe) */
+                }
+                mline p = m;
+                ml_move(&p, d);
+                for (unsigned w = 0; w < sizeof match_side_m / sizeof match_side_m[0] && got < 2 && !c.err; w++) {
+                    uint16_t mask = classes;
+                    for (int turn = 0; turn < 2 && got < 2; turn++) {
+                        mseg q;
+                        if (!match_at(&c, &p, match_side_m[w] / unit_m, mask, &q))
+                            break;
+                        if (have && same_seg(&q, &last)) {
+                            if (!w) {          /* not yet past the end of the last one */
+                                still_d = p.s - m.s + q.rem;
+                                on = 1;
+                            }
+                            break;
+                        }
+                        int joins = !have || (q.ax == last.bx && q.ay == last.by);
+                        int ends_on = total - p.s < q.rem - c.radius;
+                        float a = 0.0f;        /* from m to where the line passes its end */
+                        if (joins && (ends_on || ml_near(&m, p.s - m.s + q.rem + 2.0f * c.radius, q.bx, q.by, &a) <= 0.5f * c.radius)) {
+                            mline e = m;
+                            if (ends_on)
+                                a = total - m.s;
+                            int on_end = !ml_move(&e, a);
+                            int fits = on_end || match_goes_on(&c, &e, total, unit_m, classes, &q) ? 2 : 1;
+                            if (fits > got) {
+                                g = q;
+                                at = a;
+                                got = fits;
+                            }
+                            break;
+                        }
+                        if (!any && !w) {      /* (the one furthest ahead is kept) */
+                            loose = q;
+                            loose_d = p.s - m.s;
+                            any = 1;
+                        }
+                        /* another road of the same kind may hide the right one: once more
+                         * without this one's class (a ramp beside its motorway) */
+                        mask = (uint16_t)((mask ? mask : 0x7FFF) & ~(1u << q.cls));
+                        if (!mask)
+                            break;
+                    }
+                }
+            }
+            if (c.err)
+                break;
+            if (!got && on && !any) {          /* still on the last segment: to its end */
+                if (!ml_move(&m, still_d + eps))
+                    break;
+                continue;
+            }
+            if (!got && !any) {                /* no road here */
+                if (!ml_move(&m, MATCH_GAP_M / unit_m))
+                    break;
+                have = 0;
+                continue;
+            }
+            /* What of it lies under the line. A segment that fits begins where the line is
+             * (or before it, at the line's start): the line up to its end. One that does not
+             * join: from the place it was found back to its start and on to its end. */
+            float under = at < g.len ? at : g.len;
+            if (!got) {
+                g = loose;
+                float back = g.len - g.rem < loose_d ? g.len - g.rem : loose_d;
+                float fore = g.rem < total - m.s - loose_d ? g.rem : total - m.s - loose_d;
+                under = back + fore;
+                at = loose_d + fore;
+                if (have)
+                    out.gaps++;
+            }
+            if (under >= match_need(min_part, g.len, eps)) {
+                if (n < max_edge) {
+                    edge[n].ax = g.ax; edge[n].ay = g.ay; edge[n].bx = g.bx; edge[n].by = g.by;
+                    edge[n].len = g.len;
+                    edge[n].both = 0;
+                }
+                n++;
+                out.matched_m += under;
+            }
+            last = g;
+            have = 1;
+            float before = m.s;
+            ml_move(&m, at);                   /* to where the line passes its end */
+            if (m.s <= before + 0.5f && !ml_move(&m, eps))
+                break;
+        }
+        out.line_m = total * unit_m;
+        out.matched_m = (out.matched_m < total ? out.matched_m : total) * unit_m;
+    }
+    int stored = n < max_edge ? n : max_edge;
+    if (ev && stored > 0) {
+        ev->box.x0 = ev->box.x1 = edge[0].ax;
+        ev->box.y0 = ev->box.y1 = edge[0].ay;
+        for (int k = 0; k < stored; k++) {
+            const int32_t px[2] = {edge[k].ax, edge[k].bx}, py[2] = {edge[k].ay, edge[k].by};
+            for (int j = 0; j < 2; j++) {
+                if (px[j] < ev->box.x0) ev->box.x0 = px[j];
+                if (px[j] > ev->box.x1) ev->box.x1 = px[j];
+                if (py[j] < ev->box.y0) ev->box.y0 = py[j];
+                if (py[j] > ev->box.y1) ev->box.y1 = py[j];
+            }
+        }
+        ev->n = (uint16_t)stored;
+    }
+    out.n = (uint16_t)(n > 0xFFFF ? 0xFFFF : n);
+    if (res)
+        *res = out;
+    return c.err ? c.err : (n > max_edge ? MM_E_LIMIT : MM_OK);
+}
+
+/* ---------------------------------------------------------------- events on the route ahead */
+int mm_nav_route_ahead(const mm_nav_route *nav, const mm_route *r,
+                       const mm_route_event *ev, int n_ev, const mm_route_edge *edge, int n_edge,
+                       const uint8_t *speed_kmh, mm_nav_ahead *out)
+{
+    static const uint8_t defaults[MM_CLASS_COUNT] = MM_ROUTE_SPEED_KMH;
+    memset(out, 0, sizeof *out);
+    out->closed_m = out->slow_m = -1.0f;
+    if (!r->pt || r->n < 2 || nav->pt != r->pt || nav->n != r->n || nav->seg >= r->n)
+        return MM_E_NOROUTE;
+    if (!ev || !edge || n_ev <= 0 || n_edge <= 0 || !(nav->total > 0.0f))
+        return MM_OK;
+    if (!speed_kmh)
+        speed_kmh = defaults;
+    const mm_route_pt *pt = r->pt;
+    float unit_m = r->length_m / nav->total;
+    float done = nav->base + (nav->seg ? nav->t * rt_length(pt, nav->seg) : 0.0f);
+    float s = 0.0f;                            /* length of the route before point i */
+    for (uint32_t i = 0; i + 1 < r->n; i++) {
+        if (i)
+            s += rt_length(pt, i);
+        /* Does a listed segment begin at this point, and does the route run over it: to its
+         * other connection point, over its length? Of several the slowest counts. */
+        unsigned pct = 100;
+        float len = 0.0f;
+        int which = 0;
+        for (int k = 0; k < n_ev && pct; k++) {
+            const mm_rect *b = &ev[k].box;
+            if (ev[k].speed_pct >= pct || pt[i].x < b->x0 || pt[i].x > b->x1 || pt[i].y < b->y0 || pt[i].y > b->y1)
+                continue;
+            int end = ev[k].first + ev[k].n < n_edge ? ev[k].first + ev[k].n : n_edge;
+            for (int q = ev[k].first; q < end; q++) {
+                const mm_route_edge *e = &edge[q];
+                int fw = e->ax == pt[i].x && e->ay == pt[i].y;
+                if (!fw && !(e->both && e->bx == pt[i].x && e->by == pt[i].y))
+                    continue;
+                int32_t tx = fw ? e->bx : e->ax, ty = fw ? e->by : e->ay;
+                float lim = 0.01f * e->len + 2.0f, acc = 0.0f;
+                uint32_t j = i;
+                while (++j < r->n) {
+                    acc += rt_length(pt, j);
+                    if ((pt[j].x == tx && pt[j].y == ty) || acc > e->len + lim)
+                        break;
+                }
+                if (j < r->n && pt[j].x == tx && pt[j].y == ty && fabsf(acc - e->len) <= lim) {
+                    pct = ev[k].speed_pct;
+                    len = acc;
+                    which = k;
+                    break;
+                }
+            }
+        }
+        if (pct >= 100 || s + len <= done)
+            continue;                          /* not listed, or behind the vehicle */
+        float from = s > done ? (s - done) * unit_m : 0.0f;
+        float part = (s > done ? len : s + len - done) * unit_m;       /* what of it is ahead */
+        if (!pct) {
+            if (out->closed_m < 0.0f) {
+                out->closed_m = from;
+                out->closed_event = (uint16_t)which;
+            }
+            continue;
+        }
+        if (out->slow_m < 0.0f) {
+            out->slow_m = from;
+            out->slow_event = (uint16_t)which;
+        }
+        out->slow_len_m += part;
+        unsigned cls = r->n_road ? r->road[rt_road(r, i + 1)].cls : MM_CLASS_COUNT;
+        if (cls < MM_CLASS_COUNT && speed_kmh[cls])
+            out->delay_s += part * 3.6f / (float)speed_kmh[cls] * (100.0f / (float)pct - 1.0f);
+    }
+    return MM_OK;
+}

@@ -25,10 +25,7 @@
 #define GOAL 1u
 #define EXT_SLOTS 64
 
-static const uint8_t default_speed[MM_CLASS_COUNT] = {
-    /* motorway trunk primary secondary tertiary */ 110, 80, 60, 50, 50,
-    /* links */ 60, 50, 40, 40, 40,
-    /* unclassified residential living_street service road */ 40, 30, 10, 15, 30};
+static const uint8_t default_speed[MM_CLASS_COUNT] = MM_ROUTE_SPEED_KMH;
 
 typedef struct {
     int32_t x, y;
@@ -101,8 +98,35 @@ typedef struct {
     uint8_t pcls, pow_;
     uint8_t pshut;                /* the piece is a road without through traffic */
     /* roads without through traffic */
-    uint8_t use_restricted;       /* 1 = they are roads like any other */
+    uint8_t use_restricted;       /* 1 = they are roads like any other; 2 = outside the zones
+                                   * they are taken at 'dear' times their time */
     uint8_t blocked;              /* the search left one aside that it would have taken */
+    float dear;                   /* mm_route_opts.through_cost */
+    float dear_s;                 /* seconds that it added to the route (build_geometry) */
+    /* closed and slow roads (mm_route_opts.event, edge) */
+    const mm_route_event *event;
+    const mm_route_edge *edge;
+    uint16_t n_event, n_edge;     /* n_edge 0 = none: nothing is looked up */
+    mm_rect ebox;                 /* around all events */
+    /* smaller roads around closed and very slow roads (class_ok, tile_cls) */
+    uint8_t area;                 /* there are such events */
+    uint8_t area_pct;             /* mm_route_opts.area_pct */
+    mm_rect abox;                 /* around all of them */
+    int32_t area_r[3];            /* near, mid, far around an event's box, units */
+    float shut_cost;              /* mm_route_opts.closed_cost */
+    uint16_t open[2];             /* closed events that are driven at that price: the start's
+                                   * and the goal's (NO_EVENT = none) */
+    uint16_t hit;                 /* the event that made edge_mult answer SHUT last */
+    uint8_t open_all;             /* the last attempt: every closed road is driven at the price */
+    uint8_t shut_seen;            /* the search left a closed road aside */
+    uint8_t closed;               /* MM_ROUTE_START_CLOSED, MM_ROUTE_GOAL_CLOSED of this attempt */
+    uint8_t shut_passed;          /* the route runs over a closed road (build_geometry) */
+    /* the start's and the goal's own road, [0] driven from A to B, [1] from B to A (own_road) */
+    float s_m[2];                 /* edge_mult of the start's */
+    float s_c[2], g_c[2];         /* cost of the part between the point and its end, or SHUT */
+    float s_sp[2][2], g_sp[2][2]; /* of that cost: [0] the seconds that a slow road adds,
+                                   * [1] what the price of a closed road adds */
+    float slow_s;                 /* seconds that slow roads add to the route (build_geometry) */
     uint8_t zmode;                /* gather collects such roads only, in both directions */
     zone_t zone[2];               /* of the start, of the goal */
     /* the route's roads and junctions, noted while its points are written (build_geometry) */
@@ -130,9 +154,42 @@ static int usable(const rctx_t *r, int cls)
     return cls < MM_CLASS_COUNT && ((r->usable >> cls) & 1);
 }
 
+/* The gap between two boxes along the axis where it is wider, 0 if they touch or overlap
+ * (a point is a box without size). Whole numbers: this is asked for every minor road. */
+static int32_t box_gap(const mm_rect *a, const mm_rect *b)
+{
+    int32_t gx = a->x0 > b->x1 ? a->x0 - b->x1 : (b->x0 > a->x1 ? b->x0 - a->x1 : 0);
+    int32_t gy = a->y0 > b->y1 ? a->y0 - b->y1 : (b->y0 > a->y1 ? b->y0 - a->y1 : 0);
+    return gx > gy ? gx : gy;
+}
+
+/* an event with smaller roads around it: a closed road, or a very slow one */
+static int has_area(const rctx_t *r, const mm_route_event *ev)
+{
+    return ev->speed_pct <= r->area_pct && ev->n && ev->first < r->n_edge;
+}
+
+/* Which roads the events let in at q, a point or a tile: 0 = every class (q lies within
+ * 'near' of an event's box), 1 = up to tertiary, 2 = up to secondary, 3 = none of them. */
+static int area_level(const rctx_t *r, const mm_rect *q)
+{
+    int lvl = 3;
+    if (!r->area || box_gap(&r->abox, q) > r->area_r[2])
+        return lvl;
+    for (unsigned i = 0; i < r->n_event && lvl; i++) {
+        if (!has_area(r, &r->event[i]))
+            continue;
+        int32_t g = box_gap(&r->event[i].box, q);
+        while (lvl && g <= r->area_r[lvl - 1])
+            lvl--;
+    }
+    return lvl;
+}
+
 /* road hierarchy: all roads near start and goal, fewer further away
  *   near:  every class          mid: up to tertiary (+ links)
- *   far:   up to secondary      beyond: motorway, trunk, primary (+ links) */
+ *   far:   up to secondary      beyond: motorway, trunk, primary (+ links)
+ * and the same around closed and very slow roads, measured from the event's box */
 static int class_ok(const rctx_t *r, int cls, int32_t x, int32_t y)
 {
     if (cls <= MM_PRIMARY || (cls >= MM_MOTORWAY_LINK && cls <= MM_PRIMARY_LINK))
@@ -142,11 +199,14 @@ static int class_ok(const rctx_t *r, int cls, int32_t x, int32_t y)
     float d = ax * ax + ay * ay, e = bx * bx + by * by;
     if (e < d)
         d = e;
-    if (cls >= MM_UNCLASSIFIED)
-        return d <= r->near2;
-    if (cls == MM_TERTIARY || cls == MM_TERTIARY_LINK)
-        return d <= r->mid2;
-    return d <= r->far2;                      /* secondary, secondary_link */
+    /* 0 = every class is let in up to 'near', 1 = tertiary up to 'mid', 2 = secondary up to 'far' */
+    int lvl = cls >= MM_UNCLASSIFIED ? 0 : (cls == MM_TERTIARY || cls == MM_TERTIARY_LINK ? 1 : 2);
+    if (d <= (lvl == 0 ? r->near2 : (lvl == 1 ? r->mid2 : r->far2)))
+        return 1;
+    if (!r->area)
+        return 0;
+    mm_rect q = {x, y, x, y};
+    return area_level(r, &q) <= lvl;
 }
 
 static float rect_d2(const mm_rect *e, int32_t x, int32_t y)
@@ -162,13 +222,13 @@ static int tile_cls(const rctx_t *r, const mm_rect *ext)
     float d = rect_d2(ext, r->sx, r->sy), e = rect_d2(ext, r->gx, r->gy);
     if (e < d)
         d = e;
-    if (d <= r->near2)
-        return 255;
-    if (d <= r->mid2)
-        return MM_TERTIARY_LINK;
-    if (d <= r->far2)
-        return MM_SECONDARY_LINK;
-    return MM_PRIMARY_LINK;
+    int lvl = d <= r->near2 ? 0 : (d <= r->mid2 ? 1 : (d <= r->far2 ? 2 : 3));
+    if (lvl && r->area) {
+        int a = area_level(r, ext);
+        if (a < lvl)
+            lvl = a;
+    }
+    return lvl == 0 ? 255 : (lvl == 1 ? MM_TERTIARY_LINK : (lvl == 2 ? MM_SECONDARY_LINK : MM_PRIMARY_LINK));
 }
 
 static float heur(const rctx_t *r, int32_t x, int32_t y)
@@ -332,13 +392,15 @@ static void relax(rctx_t *r, int32_t x, int32_t y, float cost)
 }
 
 /* ---------------------------------------------------------------- roads without through traffic */
-/* May a road without through traffic be taken at (x, y)? Only where it belongs to the start
- * or to the goal: at a point of their zones, or, for a zone too large to list, within the
- * all-roads distance of the start (the goal). This is the one test of the rule: the search,
- * follow() and the geometry must take the same roads, or the route cannot be rebuilt. */
+/* May a road without through traffic be taken at (x, y) like any other road? Only where it
+ * belongs to the start or to the goal: at a point of their zones, or, for a zone too large
+ * to list, within the all-roads distance of the start (the goal). This is the one test of
+ * the rule: the search, follow() and the geometry must take the same roads at the same
+ * cost, or the route cannot be rebuilt. Where the answer is no, the road is left aside, or,
+ * in the search that has to pass through such roads (use_restricted 2), it is dear. */
 static int zone_has(const rctx_t *r, int32_t x, int32_t y)
 {
-    if (r->use_restricted)
+    if (r->use_restricted == 1)
         return 1;
     for (int side = 0; side < 2; side++) {
         const zone_t *z = &r->zone[side];
@@ -408,10 +470,73 @@ static void add_edge(rctx_t *r, int32_t x, int32_t y, float cost)
     r->gn++;
 }
 
-/* the road of the piece from q to (x, y), if the hierarchy admits it there and through
- * traffic may take it at q */
-static void take_edge(rctx_t *r, int32_t x, int32_t y, float cost)
+/* ---------------------------------------------------------------- closed and slow roads */
+/* The cost of a closed road in a list of roads at a point. It stays in the list, because it
+ * is a road at that junction, but nothing drives it: every reader of such a list tests for
+ * it before it uses the cost. */
+#define SHUT (-1.0f)
+/* edge_mult: the road is closed, but driven at the price (the start's or the goal's event,
+ * or the last attempt) */
+#define OPENED (-2.0f)
+#define NO_EVENT 0xFFFFu
+
+/* both ends of a road lie in the box */
+static int in_box(const mm_rect *b, int32_t ax, int32_t ay, int32_t bx, int32_t by)
 {
+    return ax >= b->x0 && ax <= b->x1 && ay >= b->y0 && ay <= b->y1 &&
+           bx >= b->x0 && bx <= b->x1 && by >= b->y0 && by <= b->y1;
+}
+
+/* What the road of length len from the connection point (ax, ay) to the next one (bx, by)
+ * costs against its own time: 1 = no event lists it, more = it is slow, SHUT = closed,
+ * OPENED = closed and driven at the price.
+ * Whole numbers decide whether a road can be listed at all: a search far from every event
+ * pays the first test, a road inside an event's box a scan of that event's segments. */
+static float edge_mult(rctx_t *r, int32_t ax, int32_t ay, int32_t bx, int32_t by, float len)
+{
+    if (!in_box(&r->ebox, ax, ay, bx, by))
+        return 1.0f;
+    unsigned pct = 100;
+    int opened = 0;
+    for (unsigned i = 0; i < r->n_event; i++) {
+        const mm_route_event *ev = &r->event[i];
+        if (ev->speed_pct >= pct || !in_box(&ev->box, ax, ay, bx, by))
+            continue;
+        uint32_t end = (uint32_t)ev->first + ev->n;
+        if (end > r->n_edge)
+            end = r->n_edge;
+        uint32_t k = ev->first;
+        for (; k < end; k++) {
+            const mm_route_edge *e = &r->edge[k];
+            if (!((e->ax == ax && e->ay == ay && e->bx == bx && e->by == by) ||
+                  (e->both && e->ax == bx && e->ay == by && e->bx == ax && e->by == ay)))
+                continue;
+            /* the road graph rounds lengths to half units, and a length measured along the
+             * geometry differs a little from both */
+            if (fabsf(len - e->len) <= 0.01f * e->len + 2.0f)
+                break;
+        }
+        if (k == end)
+            continue;                         /* not a road of this event */
+        if (ev->speed_pct) {
+            pct = ev->speed_pct;
+        } else if (r->open_all || i == r->open[0] || i == r->open[1]) {
+            opened = 1;
+        } else {
+            r->hit = (uint16_t)i;
+            return SHUT;
+        }
+    }
+    if (opened)
+        return OPENED;
+    return pct >= 100 ? 1.0f : 100.0f / (float)pct;
+}
+
+/* the road of the piece from q to (x, y), of length len, if the hierarchy admits it there
+ * and through traffic may take it at q */
+static void take_edge(rctx_t *r, int32_t x, int32_t y, float len)
+{
+    float cost = len * r->kcls[r->pcls];
     if (r->allroads) {
         add_edge(r, x, y, cost);
         return;
@@ -419,8 +544,20 @@ static void take_edge(rctx_t *r, int32_t x, int32_t y, float cost)
     if (!class_ok(r, r->pcls, x, y))
         return;
     if (r->pshut && !zone_has(r, r->qx, r->qy)) {
-        r->blocked = 1;
-        return;
+        if (!r->use_restricted) {
+            r->blocked = 1;
+            return;
+        }
+        cost *= r->dear;                      /* costs only grow: the estimate stays a lower bound */
+    }
+    if (r->n_edge && !r->zmode) {             /* (a zone is where such roads lead, open or not) */
+        float m = edge_mult(r, r->qx, r->qy, x, y, len);
+        if (m == SHUT) {
+            r->shut_seen = 1;
+            cost = SHUT;
+        } else {
+            cost *= m < 0.0f ? r->shut_cost : m;
+        }
     }
     add_edge(r, x, y, cost);
 }
@@ -428,14 +565,13 @@ static void take_edge(rctx_t *r, int32_t x, int32_t y, float cost)
 static void ex_node(void *user, int32_t x, int32_t y, float len)
 {
     rctx_t *r = (rctx_t *)user;
-    float k = r->kcls[r->pcls];
     if (r->after_q) {                         /* q -> this point, in drawing direction */
-        take_edge(r, x, y, len * k);
+        take_edge(r, x, y, len);
         r->after_q = 0;
     }
     if (x == r->qx && y == r->qy) {
         if (!r->pow_)                         /* q -> previous point, against it */
-            take_edge(r, r->lx, r->ly, len * k);
+            take_edge(r, r->lx, r->ly, len);
         r->after_q = 1;
     }
     r->lx = x;
@@ -482,7 +618,7 @@ static int zone_fill(rctx_t *r, int side)
     const mm_road_pt *s = side ? &r->s1 : &r->s0;
     zone_t *z = &r->zone[side];
     z->n = z->wide = 0;
-    if (!(s->attr & MM_ATTR_NO_THROUGH) || r->use_restricted)
+    if (!(s->attr & MM_ATTR_NO_THROUGH) || r->use_restricted == 1)
         return MM_OK;
     zone_add(z, s, s->ax, s->ay);
     zone_add(z, s, s->bx, s->by);
@@ -548,6 +684,8 @@ static int follow(rctx_t *r, int32_t fx, int32_t fy, int32_t *x, int32_t *y, flo
             }
         if (cnt != 1)
             return cnt > 1;                   /* junction: stop there; dead end: drop */
+        if (r->e2[only].cost < 0.0f)
+            return 0;                         /* the road goes on, but it is closed */
         fx = *x;
         fy = *y;
         *x = r->e2[only].x;
@@ -559,15 +697,79 @@ static int follow(rctx_t *r, int32_t fx, int32_t fy, int32_t *x, int32_t *y, flo
     return 1;
 }
 
+/* The cost of a part of the start's or of the goal's own road, 'cost' at the road's own
+ * speed, with the road's edge_mult m: SHUT = it is closed. A part without length is no
+ * road: a start or goal at the very end of a closed road is at its junction. sp[0]: what a
+ * slow road adds to the driving time of that part, sp[1]: what the price of a closed one
+ * adds to its cost. */
+static float part_cost(const rctx_t *r, float cost, float m, float *sp)
+{
+    sp[0] = sp[1] = 0.0f;
+    if (cost == 0.0f)
+        return 0.0f;
+    if (m == SHUT)
+        return SHUT;
+    int priced = m < 0.0f;
+    if (priced)
+        m = r->shut_cost;
+    sp[priced] = cost * m - cost;
+    return cost * m;
+}
+
+/* The road that s lies on (the start's, the goal's), as events have it. m: its edge_mult,
+ * [0] from A to B, [1] from B to A. c: the cost of the part of it that is driven in that
+ * direction: from the start to B and to A, or (goal) from A and from B to the goal;
+ * sp: per direction what part_cost gives. */
+static void own_road(rctx_t *r, const mm_road_pt *s, int goal, float *m, float *c, float (*sp)[2])
+{
+    float k = r->kcls[s->cls];
+    m[0] = m[1] = 1.0f;
+    if (r->n_edge) {
+        float len = s->la + s->lb;
+        m[0] = edge_mult(r, s->ax, s->ay, s->bx, s->by, len);
+        m[1] = edge_mult(r, s->bx, s->by, s->ax, s->ay, len);
+    }
+    c[0] = part_cost(r, (goal ? s->la : s->lb) * k, m[0], sp[0]);
+    c[1] = part_cost(r, (goal ? s->lb : s->la) * k, m[1], sp[1]);
+}
+
+/* The start's and the goal's own road for this attempt. If the start has no open way off
+ * its road, or the goal none onto its road, it lies on a closed road: the roads of that
+ * event are then driven at the price (r->open), and both roads are looked at again, because
+ * one event may hold both. */
+static void own_roads(rctx_t *r)
+{
+    float gm[2];
+    r->open[0] = r->open[1] = NO_EVENT;
+    r->closed = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int side = 0; side < 2; side++) {
+            const mm_road_pt *s = side ? &r->s1 : &r->s0;
+            float *c = side ? r->g_c : r->s_c;
+            r->hit = NO_EVENT;
+            own_road(r, s, side, side ? gm : r->s_m, c, side ? r->g_sp : r->s_sp);
+            /* the second direction: only on a two-way road, or from the very end of the road */
+            int two = !s->oneway || (side ? (s->x == s->bx && s->y == s->by) : (s->x == s->ax && s->y == s->ay));
+            if (!pass && c[0] < 0.0f && (!two || c[1] < 0.0f) && r->hit != NO_EVENT) {
+                r->open[side] = r->hit;
+                r->closed |= side ? MM_ROUTE_GOAL_CLOSED : MM_ROUTE_START_CLOSED;
+            }
+            if (c[0] < 0.0f || c[1] < 0.0f)
+                r->shut_seen = 1;             /* (as a closed road that take_edge leaves aside) */
+        }
+        if (!r->closed)
+            break;
+    }
+}
+
 static void goal_edges(rctx_t *r)
 {
     const mm_road_pt *g = &r->s1;
-    float k = r->kcls[g->cls];
-    if (r->ux == g->ax && r->uy == g->ay)
-        relax_k(r, GOAL, r->gu + g->la * k, r->u, g->x, g->y);
+    if (r->ux == g->ax && r->uy == g->ay && r->g_c[0] >= 0.0f)
+        relax_k(r, GOAL, r->gu + r->g_c[0], r->u, g->x, g->y);
     /* against the drawing direction only on two-way roads, or if the goal is B itself */
-    if ((!g->oneway || (g->x == g->bx && g->y == g->by)) && r->ux == g->bx && r->uy == g->by)
-        relax_k(r, GOAL, r->gu + g->lb * k, r->u, g->x, g->y);
+    if ((!g->oneway || (g->x == g->bx && g->y == g->by)) && r->ux == g->bx && r->uy == g->by && r->g_c[1] >= 0.0f)
+        relax_k(r, GOAL, r->gu + r->g_c[1], r->u, g->x, g->y);
 }
 
 static int same_segment(const mm_road_pt *a, const mm_road_pt *b)
@@ -596,13 +798,18 @@ static int search(rctx_t *r)
     r->gu = 0.0f;
     float k0 = r->kcls[r->s0.cls];
     float tf = r->turn_fw, tb = r->turn_bw;   /* both 0 unless a direction of travel is known */
-    relax(r, r->s0.bx, r->s0.by, r->s0.lb * k0 + tf);
-    if (!r->s0.oneway || (r->s0.x == r->s0.ax && r->s0.y == r->s0.ay))
-        relax(r, r->s0.ax, r->s0.ay, r->s0.la * k0 + tb);
+    /* the roads of start and goal themselves, which may be slow or closed */
+    float c0, sp[2];
+    own_roads(r);
+    if (r->s_c[0] >= 0.0f)
+        relax(r, r->s0.bx, r->s0.by, r->s_c[0] + tf);
+    if ((!r->s0.oneway || (r->s0.x == r->s0.ax && r->s0.y == r->s0.ay)) && r->s_c[1] >= 0.0f)
+        relax(r, r->s0.ax, r->s0.ay, r->s_c[1] + tb);
     if (same_segment(&r->s0, &r->s1)) {
         float d = r->s1.la - r->s0.la;        /* the goal lies towards B (>= 0) or towards A */
-        if (d >= 0.0f || !r->s0.oneway)
-            relax_k(r, GOAL, fabsf(d) * k0 + (d >= 0.0f ? tf : tb), START, r->s1.x, r->s1.y);
+        int to_a = d < 0.0f;
+        if ((!to_a || !r->s0.oneway) && (c0 = part_cost(r, fabsf(d) * k0, r->s_m[to_a], sp)) >= 0.0f)
+            relax_k(r, GOAL, c0 + (to_a ? tb : tf), START, r->s1.x, r->s1.y);
     }
     while (r->nheap) {
         uint16_t u = heap_pop(r);
@@ -624,7 +831,7 @@ static int search(rctx_t *r)
          * cost. (Turning around on the spot is offered at the start, at that cost.) */
         int back = 0;
         int32_t ox = 0, oy = 0;
-        float seg = 0.0f;
+        float seg = 0.0f, segk = k0;
         if ((tf != 0.0f || tb != 0.0f) && n->parent == START) {
             const mm_road_pt *s = &r->s0;
             int at_b = n->x == s->bx && n->y == s->by;
@@ -632,7 +839,8 @@ static int search(rctx_t *r)
                 back = 1;
                 ox = at_b ? s->ax : s->bx;
                 oy = at_b ? s->ay : s->by;
-                seg = (s->la + s->lb) * k0;
+                segk = k0 * r->s_m[at_b];        /* (as slow as the road back is) */
+                seg = (s->la + s->lb) * segk;
             }
         }
         if (!(back && same_segment(&r->s0, &r->s1)))
@@ -640,9 +848,11 @@ static int search(rctx_t *r)
         for (int i = 0; i < ne && !r->full; i++) {
             int32_t x = r->e1[i].x, y = r->e1[i].y;
             float c = r->e1[i].cost;
+            if (c < 0.0f)
+                continue;                     /* a closed road */
             /* the segment is known by its other end and its length (the road graph rounds
              * lengths to half units) */
-            if (back && x == ox && y == oy && fabsf(c - seg) <= 0.01f * seg + 2.0f * k0)
+            if (back && x == ox && y == oy && fabsf(c - seg) <= 0.01f * seg + 2.0f * segk)
                 continue;
             if (follow(r, r->ux, r->uy, &x, &y, &c, 0, 0, 0))
                 relax(r, x, y, c);
@@ -683,6 +893,9 @@ typedef struct {
     float acc;
     uint8_t cls, oneway;
     uint8_t zone;                /* roads without through traffic may be taken at u (zone_has) */
+    uint8_t dear, bdear;         /* this piece, the best piece: taken at the dear cost */
+    float bmult;                 /* edge_mult of the best piece's road from u to v */
+    uint8_t bopen;               /* that road is closed and driven at the price */
     int found;
     /* the directions in which the other roads leave u, for the side of a fork */
     uint8_t fork;                /* 1 = wanted */
@@ -733,8 +946,12 @@ static int ed_piece(void *user, const mm_piece *p)
     g->acc = 0.0f;
     g->cls = p->cls;
     g->oneway = p->oneway;
-    if ((p->attr & MM_ATTR_NO_THROUGH) && !g->zone)
-        return 1;                             /* as in take_edge: the search did not take it */
+    g->dear = 0;
+    if ((p->attr & MM_ATTR_NO_THROUGH) && !g->zone) {
+        if (!g->r->use_restricted)
+            return 1;                         /* as in take_edge: the search did not take it */
+        g->dear = 1;                          /* or took it at that cost */
+    }
     return !usable(g->r, p->cls);             /* not a road of the search */
 }
 
@@ -756,8 +973,24 @@ static void ed_element(void *user, const mm_piece *p, const mm_element *e)
             }
         }
         float c = g->acc * g->r->kcls[g->cls];
+        if (g->dear)
+            c *= g->r->dear;
         int fw = g->lx == g->ux && g->ly == g->uy && e->x1 == g->vx && e->y1 == g->vy;
         int bw = !g->oneway && g->lx == g->vx && g->ly == g->vy && e->x1 == g->ux && e->y1 == g->uy;
+        float m = 1.0f;
+        int open = 0;
+        if ((fw || bw) && g->r->n_edge) {     /* as in take_edge: slow, closed and not taken, or at the price */
+            m = edge_mult(g->r, g->ux, g->uy, g->vx, g->vy, g->acc);
+            if (m == SHUT) {
+                fw = bw = 0;
+            } else if (m < 0.0f) {
+                open = 1;
+                m = 1.0f;
+                c *= g->r->shut_cost;
+            } else {
+                c *= m;
+            }
+        }
         if ((fw || bw) && (!g->found || c < g->best)) {
             g->found = 1;
             g->best = c;
@@ -769,6 +1002,9 @@ static void ed_element(void *user, const mm_piece *p, const mm_element *e)
             g->bk1 = g->k;
             g->bback = !fw;
             g->bcls = g->tcls;
+            g->bdear = g->dear;
+            g->bmult = m;
+            g->bopen = (uint8_t)open;
         }
         g->lx = e->x1;
         g->ly = e->y1;
@@ -1136,8 +1372,10 @@ static int roads_at(rctx_t *r, geoctx *g, int32_t ax, int32_t ay, int32_t bx, in
     return for_tiles(r, &q, ed_tile, g);
 }
 
-/* junc: a, the route's last point so far, is a junction */
-static int emit_edge(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, int32_t by, int junc)
+/* junc: a, the route's last point so far, is a junction. cost: what the search counted for
+ * this road; if it was taken dear, the part above its driving time is summed up, and if it
+ * is slow, the part of its driving time that this adds. */
+static int emit_edge(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, int32_t by, int junc, float cost)
 {
     geoctx g;
     junc = junc && o->n;
@@ -1146,6 +1384,17 @@ static int emit_edge(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, in
         return e;
     if (!g.found)
         return MM_E_FORMAT;
+    if (g.bdear) {
+        r->dear_s += cost - cost / r->dear;
+        cost /= r->dear;
+    }
+    if (g.bopen) {
+        r->dear_s += cost - cost / r->shut_cost;
+        cost /= r->shut_cost;
+        r->shut_passed = 1;
+    }
+    if (g.bmult > 1.0f)
+        r->slow_s += cost - cost / g.bmult;
     uint32_t at = o->n - 1;
     e = emit_span(r, o, g.bm, g.btx, g.bty, g.bcls, g.bpiece, g.bk0, 0.0f, g.bk1, 1.0f, g.bback);
     if (!e && junc)
@@ -1169,6 +1418,8 @@ static int emit_link(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, in
     for (int i = 0; i < n; i++) {
         int32_t x = first[i].x, y = first[i].y;
         float c = first[i].cost;
+        if (c < 0.0f)
+            continue;                         /* a closed road: a road at this junction, not a way */
         if (follow(r, ax, ay, &x, &y, &c, 1, bx, by) && x == bx && y == by && (best < 0 || c < best_c)) {
             best = i;
             best_c = c;
@@ -1179,8 +1430,9 @@ static int emit_link(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, in
     if (best < 0)
         return MM_E_FORMAT;
     int32_t px = ax, py = ay, x = first[best].x, y = first[best].y;
+    float cost = first[best].cost;
     for (int step = 0; step <= MAX_PASS; step++) {
-        int e = emit_edge(r, o, px, py, x, y, junc && step == 0);
+        int e = emit_edge(r, o, px, py, x, y, junc && step == 0, cost);
         if (e)
             return e;
         r->jpx = px;
@@ -1197,12 +1449,13 @@ static int emit_link(rctx_t *r, ptbuf *o, int32_t ax, int32_t ay, int32_t bx, in
         for (int i = 0; i < m; i++)
             if (r->e2[i].x != px || r->e2[i].y != py)
                 only = i;
-        if (only < 0)
+        if (only < 0 || r->e2[only].cost < 0.0f)
             return MM_E_FORMAT;
         px = x;
         py = y;
         x = r->e2[only].x;
         y = r->e2[only].y;
+        cost = r->e2[only].cost;
     }
     return MM_E_FORMAT;
 }
@@ -1236,6 +1489,7 @@ static int build_geometry(rctx_t *r, ptbuf *o)
 {
     uint32_t len = r->path_len;
     o->n = 0;
+    r->dear_s = 0.0f;                         /* (this runs twice if the first pass only counts) */
     uint32_t ka0, kb0, ka1, kb1;
     int e = snap_range(r, &r->s0, &ka0, &kb0);
     if (!e)
@@ -1243,8 +1497,14 @@ static int build_geometry(rctx_t *r, ptbuf *o)
     if (e)
         return e;
     const mm_road_pt *s0 = &r->s0, *s1 = &r->s1;
+    r->shut_passed = 0;
     if (len == 2) {                                  /* start -> goal on one segment */
         int back = s1->la < s0->la;
+        float sp[2];
+        part_cost(r, fabsf(s1->la - s0->la) * r->kcls[s0->cls], r->s_m[back], sp);
+        r->slow_s = sp[0];
+        r->dear_s = sp[1];
+        r->shut_passed = sp[1] > 0.0f;
         uint32_t a = back ? s1->element : s0->element, b = back ? s0->element : s1->element;
         float ta = back ? s1->t : s0->t, tb = back ? s0->t : s1->t;
         if (a == b && ta > tb) { float t = ta; ta = tb; tb = t; }
@@ -1256,6 +1516,10 @@ static int build_geometry(rctx_t *r, ptbuf *o)
     /* first real node: B (forward) or A (backward) of the start piece */
     uint16_t v1 = r->path[len - 2];
     int fw0 = r->node[v1].x == s0->bx && r->node[v1].y == s0->by;
+    /* what the start's and the goal's own road add if they are slow (the roads between are
+     * summed in emit_edge) */
+    r->slow_s = r->s_sp[!fw0][0];
+    r->dear_s = r->s_sp[!fw0][1];
     if (fw0)
         e = emit_span(r, o, s0->map, s0->tx, s0->ty, 255, s0->piece, s0->element, s0->t, kb0, 1.0f, 0);
     else
@@ -1279,6 +1543,10 @@ static int build_geometry(rctx_t *r, ptbuf *o)
     if (nl < 0 && nl != MM_E_LIMIT)
         return nl;
     int fw1 = r->node[vl].x == s1->ax && r->node[vl].y == s1->ay;
+    r->slow_s += r->g_sp[!fw1][0];
+    r->dear_s += r->g_sp[!fw1][1];
+    if (r->s_sp[!fw0][1] + r->g_sp[!fw1][1] > 0.0f)
+        r->shut_passed = 1;
     int junc = o->n && (nl == MM_E_LIMIT || other_road(r, r->e2, nl));
     uint32_t at = o->n - 1;
     geoctx g;
@@ -1474,8 +1742,8 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
     out->n_road = 0;
     out->junction = NULL;
     out->uturn = 0;
-    out->widened = out->narrowed = out->restricted = 0;
-    out->length_m = out->time_s = 0.0f;
+    out->widened = out->narrowed = out->restricted = out->closed = 0;
+    out->length_m = out->time_s = out->delay_s = 0.0f;
     out->missing_bytes = 0;
     out->nodes = out->node_cap = out->work_bytes = out->expanded = out->tile_visits = out->attempts = 0;
     out->passed = 0;
@@ -1521,7 +1789,46 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
     r->cache = cache;
     r->yield = opt->yield;
     r->yield_user = opt->yield_user;
-    r->use_restricted = opt->use_restricted;
+    r->use_restricted = opt->use_restricted ? 1 : 0;
+    r->dear = opt->through_cost > 0.0f ? (opt->through_cost < 1.0f ? 1.0f : opt->through_cost) : MM_ROUTE_THROUGH_COST;
+    r->shut_cost = opt->closed_cost > 0.0f ? (opt->closed_cost < 1.0f ? 1.0f : opt->closed_cost) : MM_ROUTE_CLOSED_COST;
+    /* closed and slow roads: the box around the events that change anything; without one
+     * nothing is looked up */
+    if (opt->event && opt->edge && opt->n_edge) {
+        r->event = opt->event;
+        r->edge = opt->edge;
+        r->n_event = opt->n_event;
+        for (unsigned i = 0; i < opt->n_event; i++) {
+            const mm_route_event *ev = &opt->event[i];
+            if (ev->speed_pct >= 100 || !ev->n || ev->first >= opt->n_edge)
+                continue;
+            if (!r->n_edge) {
+                r->ebox = ev->box;
+                r->n_edge = opt->n_edge;
+                continue;
+            }
+            if (ev->box.x0 < r->ebox.x0) r->ebox.x0 = ev->box.x0;
+            if (ev->box.y0 < r->ebox.y0) r->ebox.y0 = ev->box.y0;
+            if (ev->box.x1 > r->ebox.x1) r->ebox.x1 = ev->box.x1;
+            if (ev->box.y1 > r->ebox.y1) r->ebox.y1 = ev->box.y1;
+        }
+        /* the events with smaller roads around them, and a box around those */
+        r->area_pct = opt->area_pct ? opt->area_pct : MM_ROUTE_AREA_PCT;
+        for (unsigned i = 0; i < opt->n_event && r->n_edge && opt->event_area >= 0.0f; i++) {
+            const mm_rect *b = &opt->event[i].box;
+            if (!has_area(r, &opt->event[i]))
+                continue;
+            if (!r->area) {
+                r->abox = *b;
+                r->area = 1;
+                continue;
+            }
+            if (b->x0 < r->abox.x0) r->abox.x0 = b->x0;
+            if (b->y0 < r->abox.y0) r->abox.y0 = b->y0;
+            if (b->x1 > r->abox.x1) r->abox.x1 = b->x1;
+            if (b->y1 > r->abox.y1) r->abox.y1 = b->y1;
+        }
+    }
     /* work memory: borrowed from the cache, a third of the allowed amount first, more if
      * the search runs out of it (a short route then leaves more room for tiles) */
     uint32_t lend_max = opt->work_max ? opt->work_max : cache->size / 4 * 3;
@@ -1618,6 +1925,8 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
          * not fit the memory, as "out of memory" too. */
         int narrowed = 0, widened = 0;        /* steps taken, as they stand for this attempt */
         int through = 0;                      /* roads without through traffic were let in */
+        int through_free = 0;                 /* and their price given up for lack of memory */
+        int areas_off = 0;                    /* the smaller roads around events given up for it */
         int same_roads = 0;                   /* this attempt only has more work memory */
         int probe = 0;                        /* 1 = this attempt tries wider levels after "out of
                                                * memory"; 2 = that has been tried */
@@ -1628,6 +1937,8 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
             r->near2 = (float)(lv[LV_NEAR] * lv[LV_NEAR]);
             r->mid2 = (float)(lv[LV_MID] * lv[LV_MID]);
             r->far2 = (float)(lv[LV_FAR] * lv[LV_FAR]);
+            for (int i = 0; i < 3; i++)       /* (at most 540 km, at any coord_bits far below 2^31 units) */
+                r->area_r[i] = (int32_t)(lv[i] * (opt->event_area > 0.0f ? opt->event_area : MM_ROUTE_EVENT_AREA));
             /* which roads without through traffic belong to start and goal depends on the
              * hierarchy (their zones end where it ends), so they are looked up whenever it
              * has changed */
@@ -1639,7 +1950,7 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                     break;
             }
             same_roads = 0;
-            r->blocked = 0;
+            r->blocked = r->shut_seen = 0;
             e = search(r);
 #ifdef MM_ROUTE_DEBUG
             fprintf(stderr, "attempt %d: e %d near %.0f mid %.0f far %.0f nodes %u/%u expanded %u\n", attempt, e,
@@ -1664,6 +1975,27 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                     if (!w || set_work(r, w, lend))
                         break;
                     same_roads = 1;
+                    continue;
+                }
+                if (r->area) {
+                    /* out of memory with all of it, and smaller roads around closed and
+                     * slow roads are part of what fills it: once more without them, before
+                     * anything else is given up. Not counted as an attempt, so that this
+                     * request gets the attempts it would have without them. */
+                    r->area = 0;
+                    areas_off = 1;
+                    max_attempts++;
+                    continue;
+                }
+                if (r->use_restricted == 2 && r->dear > 1.0f) {
+                    /* out of memory with all of it, in the search that pays for roads without
+                     * through traffic: the price makes it look at everything that is cheaper
+                     * to reach first. The route counts more than the price: once more
+                     * without it, before roads are taken away. Not counted as an attempt, so
+                     * that this request gets the attempts it would have without a price. */
+                    r->dear = 1.0f;
+                    through_free = 1;
+                    max_attempts++;
                     continue;
                 }
                 if (!probe && !widened && !narrowed && !through && beyond) {
@@ -1695,13 +2027,18 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                 }
             }
             if (!widen) {
-                if (e == MM_E_NOROUTE && r->blocked) {
+                if (e == MM_E_NOROUTE && (r->blocked || r->shut_seen)) {
                     /* No way with the roads that are open to through traffic, no wider
                      * hierarchy left to try, and the search left roads aside that are not
-                     * open to it: a place that can only be reached through one of them.
-                     * Once more, with them as roads like any other. (That search leaves
-                     * none aside, so this happens once.) */
-                    r->use_restricted = 1;
+                     * open to it, or that are closed: a place that can only be reached over
+                     * one of them. Once more, with roads without through traffic at a
+                     * multiple of their time outside the zones of start and goal, and with
+                     * closed roads at theirs: the route then takes the one it needs and no
+                     * other as a short cut, unless that saves more than the multiple. (That
+                     * search leaves none aside, so this happens once.) */
+                    if (!r->use_restricted)
+                        r->use_restricted = 2;
+                    r->open_all = r->n_edge != 0;
                     through = 1;
                     continue;
                 }
@@ -1717,7 +2054,10 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
                                     (r->s1.attr & MM_ATTR_NO_THROUGH ? MM_ROUTE_GOAL_RESTRICTED : 0) |
                                     (r->zone[0].wide ? MM_ROUTE_START_WIDE : 0) |
                                     (r->zone[1].wide ? MM_ROUTE_GOAL_WIDE : 0) |
-                                    (through ? MM_ROUTE_THROUGH : 0));
+                                    (through && r->use_restricted == 2 ? MM_ROUTE_THROUGH : 0) |
+                                    (through_free ? MM_ROUTE_THROUGH_FREE : 0));
+        out->closed = (uint8_t)(r->closed | (r->open_all ? MM_ROUTE_CLOSED_THROUGH : 0) |
+                                (areas_off ? MM_ROUTE_AREAS_OFF : 0));
         if (e == MM_E_NOROUTE && narrowed)
             e = MM_E_LIMIT;                   /* the limits made it fail, not the roads */
     }
@@ -1753,6 +2093,10 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
         }
         e = store_route(r, out);
         if (!e) {
+            out->time_s -= r->dear_s;         /* driving time, as with the turn-around */
+            out->delay_s = r->slow_s;
+            if (r->shut_passed)
+                out->closed |= MM_ROUTE_CLOSED_PASSED;
             double L = 0;
             for (uint32_t i = 1; i < out->n; i++) {
                 mm_element el = {0, out->pt[i - 1].x, out->pt[i - 1].y, out->pt[i].x, out->pt[i].y,
@@ -1769,7 +2113,7 @@ int mm_route_find(mm_map *const *maps, int n_maps, double lon0, double lat0, dou
         out->pt = NULL;
         out->n = 0;
         out->uturn = 0;
-        out->time_s = 0.0f;
+        out->time_s = out->delay_s = 0.0f;
     }
     return e;
 }
@@ -1840,6 +2184,8 @@ static void rd_arc_pt(void *user, float x, float y)
 void mm_route_draw(const mm_route *r, const mm_view *v, const mm_draw *d)
 {
     if (!r || r->n < 2 || !d || !d->line)
+        return;
+    if (!(v->zoom >= MM_ZOOM_MIN && v->zoom <= MM_ZOOM_MAX))     /* as mm_render: nothing is drawn */
         return;
     rdraw g;
     memset(&g, 0, sizeof g);

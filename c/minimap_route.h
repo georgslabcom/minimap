@@ -44,6 +44,11 @@ extern "C" {
 #define MM_ROUTE_FORK_DEG 45.0f         /* default of mm_route_opts.fork_deg, degrees */
 #endif
 
+/* km/h per road class where mm_route_opts.speed_kmh is NULL:
+ * motorway trunk primary secondary tertiary | their links |
+ * unclassified residential living_street service road */
+#define MM_ROUTE_SPEED_KMH {110, 80, 60, 50, 50, 60, 50, 40, 40, 40, 40, 30, 10, 15, 30}
+
 typedef struct {
     int32_t x, y;              /* file units */
     float s;                   /* sagitta of the arc from the previous point (0 = line) */
@@ -75,15 +80,66 @@ typedef struct {
 #define MM_ROUTE_START_WIDE 0x04
 #define MM_ROUTE_GOAL_WIDE 0x08
 /* There was no way without passing through roads that are not open to through traffic (a
- * place that can only be reached over one): the search was repeated with all of them as
- * roads like any other, and the route may pass through such roads anywhere. */
+ * place that can only be reached over one): the search was repeated with such roads let in
+ * everywhere, at mm_route_opts.through_cost times their time outside the places of start
+ * and goal. The route passes through the one it needs; it takes another one only where
+ * that saves more than this multiple of the time on it. */
 #define MM_ROUTE_THROUGH 0x10
+/* With MM_ROUTE_THROUGH: the work memory did not suffice for the search with that price,
+ * so the route was searched with such roads as roads like any other. */
+#define MM_ROUTE_THROUGH_FREE 0x20
+#define MM_ROUTE_THROUGH_COST 10.0f
+/* mm_route.closed: where the route search drove closed roads at mm_route_opts.closed_cost */
+#define MM_ROUTE_START_CLOSED 0x01       /* the start lies on a closed road with no open way off
+                                          * it: the roads of that event */
+#define MM_ROUTE_GOAL_CLOSED 0x02        /* the same for the goal: no open way onto its road */
+#define MM_ROUTE_CLOSED_THROUGH 0x04     /* no way without closed roads: all of them, in a last
+                                          * search */
+#define MM_ROUTE_CLOSED_PASSED 0x08      /* the route found runs over a closed road */
+#define MM_ROUTE_AREAS_OFF 0x10          /* the work memory did not suffice with smaller roads
+                                          * around events (mm_route_opts.event_area): the
+                                          * route was searched without them */
+#define MM_ROUTE_CLOSED_COST 100.0f
+#define MM_ROUTE_EVENT_AREA 1.0f         /* default of mm_route_opts.event_area */
+#define MM_ROUTE_AREA_PCT 50             /* default of mm_route_opts.area_pct */
 #ifndef MM_ROUTE_ZONE
 #define MM_ROUTE_ZONE 32                 /* 4 bytes of static RAM each, for start and for goal */
 #endif
 #if MM_ROUTE_ZONE < 2 || MM_ROUTE_ZONE > 255
 #error "MM_ROUTE_ZONE must be 2..255"
 #endif
+
+/* Closed and slow roads for a search. A segment is the road between two neighbouring
+ * connection points: what mm_snap reports as mm_road_pt.ax/ay and bx/by, with the length
+ * la + lb. Segments are grouped into events; the segments of an event share its speed. Both
+ * lists are the caller's and are only read while mm_route_find runs.
+ * A closed road is not driven, but it still counts as a road at its junctions: the route's
+ * junctions (MM_ROUTE_JUNCTION) do not change with it, so the turn away from a closed road
+ * is a turn at a junction.
+ * Two cases drive a closed road all the same, at mm_route_opts.closed_cost times its time,
+ * so that the route takes as little of it as it can (mm_route.closed says which):
+ * - The start or the goal lies on a closed road and there is no open way off it (onto it):
+ *   the roads of that event are driven at the price, every other closed road stays closed.
+ * - There is no way at all without a closed road: the search is repeated once with every
+ *   closed road at the price, together with the roads without through traffic at theirs
+ *   (MM_ROUTE_THROUGH). */
+typedef struct {
+    int32_t ax, ay, bx, by;    /* its connection points, file units: the road from A to B */
+    float len;                 /* its length, file units: tells it from another road between
+                                * the same two points (found within 1 % + 2 units) */
+    uint8_t both;              /* 1 = also the road from B to A */
+} mm_route_edge;
+
+typedef struct {
+    mm_rect box;               /* a box around the connection points of its segments, file
+                                * units, edges included. The search looks for a road only in
+                                * the events whose box holds both of its ends. */
+    uint16_t first, n;         /* its segments: mm_route_opts.edge[first] to [first + n - 1]
+                                * (what lies beyond n_edge is ignored) */
+    uint8_t speed_pct;         /* the speed on them in percent of the road's own: 0 = closed,
+                                * 1 to 99 = slower, 100 and more = no change. A road that
+                                * several events list has the lowest of their speeds. */
+} mm_route_event;
 
 typedef struct {
     const uint8_t *speed_kmh;  /* per road class (MM_CLASS_COUNT entries), NULL = defaults.
@@ -137,14 +193,58 @@ typedef struct {
                                 * the place of the start and to reach the goal: those that
                                 * are connected to the start's or the goal's road over such
                                 * roads alone. It passes through others only if there is no
-                                * way without (mm_route.restricted says so). 1 = they are
-                                * roads like any other. Maps without attributes have no
-                                * such roads. */
+                                * way without (mm_route.restricted says so, and
+                                * through_cost what they cost then). 1 = they are roads like
+                                * any other. Maps without attributes have no such roads. */
     float fork_deg;            /* a junction of the route is noted as a fork if another road
                                 * leaves it within this angle of the road the route takes
                                 * (MM_ROUTE_JUNCTION); 0 = MM_ROUTE_FORK_DEG (45), at most 89 */
+    float through_cost;        /* When there is no way without passing through roads that are
+                                * not open to through traffic (MM_ROUTE_THROUGH): the search
+                                * counts this many times the time of such a road outside the
+                                * places of start and goal, so that it takes as little of
+                                * them as it can. 0 = MM_ROUTE_THROUGH_COST (10); 1 = they
+                                * are roads like any other in that search. A high value
+                                * makes that search larger: it looks at everything that is
+                                * cheaper to reach first; if the work memory does not
+                                * suffice for it, the price is given up
+                                * (MM_ROUTE_THROUGH_FREE). mm_route.time_s stays driving time. */
+    const mm_route_event *event;   /* closed and slow roads (see mm_route_event), n_event of */
+    const mm_route_edge *edge;     /* them with n_edge segments in all; NULL / 0 = none */
+    uint16_t n_event, n_edge;
+    float event_area;          /* Around a closed road, and around a road at area_pct
+                                * percent of its speed or slower, the search takes smaller
+                                * roads as it does around start and goal, so that there is
+                                * a way round also far from both: all roads within near_m
+                                * of the event's box, and so on. This is the multiple of
+                                * near_m / mid_m / far_m that holds there: 0 =
+                                * MM_ROUTE_EVENT_AREA (1), negative = no smaller roads
+                                * around events. They cost work memory, the more the more
+                                * events and the longer their boxes; when it runs out, the
+                                * search goes on without them (MM_ROUTE_AREAS_OFF). */
+    uint8_t area_pct;          /* 0 = MM_ROUTE_AREA_PCT (50); 1 = next to closed roads only */
+    float closed_cost;         /* what a closed road costs, in multiples of its time, where
+                                * the route has to drive one (see mm_route_event);
+                                * 0 = MM_ROUTE_CLOSED_COST (100), at least 1. As with
+                                * through_cost, mm_route.time_s stays driving time. */
 } mm_route_opts;
 
+/* A route. mm_route_find fills it and keeps its points in the cache buffer.
+ *
+ * An application may fill one itself, for a line of its own such as a recorded track: all
+ * fields zero, then
+ *   pt, n       the points in the order of travel, at least 2, in memory of the application
+ *               that stays valid while the route is used. File units: mm_lonlat_to_world,
+ *               shifted right by 32 - coord_bits. s = 0 makes straight lines.
+ *   coord_bits  that of the maps (mm_map.h.coord_bits)
+ *   length_m    its length in metres: progress, distances and arrival are in proportion to it
+ *   time_s      its driving time, or 0 (the time left is then 0)
+ * mm_route_draw and the navigation (minimap_nav.h) read these fields and road, n_road and
+ * junction, nothing else, and need neither maps nor cache for it. Without the last three
+ * such a route is drawn and followed, with progress, "left the route" and arrival, but has
+ * no manoeuvre (MM_NAV_NONE) and no road at the position, and mm_nav_route_ahead finds a
+ * closed or slow road only where the road's two connection points are points of the route.
+ * mm_route_release only clears such a route: the cache holds nothing of it. */
 typedef struct {
     mm_route_pt *pt;           /* the route's points, in the cache buffer (set by mm_route_find;
                                 * NULL = no route) */
@@ -163,9 +263,14 @@ typedef struct {
      * (down to 3 km at least; mid_m and near_m never above it), because the work memory ran
      * out: such a route can be slower than the best one. */
     uint8_t widened, narrowed;
-    uint8_t restricted;        /* MM_ROUTE_START_RESTRICTED, ... MM_ROUTE_THROUGH: what the search
+    uint8_t restricted;        /* MM_ROUTE_START_RESTRICTED, ... MM_ROUTE_THROUGH_FREE: what the search
                                 * did about roads without through traffic, in its last attempt */
-    float length_m, time_s;    /* time_s is driving time: it does not include uturn_s */
+    uint8_t closed;            /* MM_ROUTE_START_CLOSED, ... MM_ROUTE_AREAS_OFF: what it did
+                                * about closed and slow roads (mm_route_event), in its last
+                                * attempt */
+    float length_m, time_s;    /* time_s is driving time: it does not include uturn_s,
+                                * through_cost or closed_cost */
+    float delay_s;             /* the part of time_s that slow roads add (mm_route_event) */
     /* after MM_E_LIMIT: cache bytes that were missing to store the route (a close
      * guide, not exact: a larger cache changes the search a little). 0 = the search itself
      * ran out of work memory (junctions) before it had a route. */
