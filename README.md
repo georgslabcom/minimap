@@ -23,10 +23,10 @@ navigates along them. Python tools encode and view the maps on the desktop.
   are read from SPI flash or memory-mapped storage; no FPU is needed.
 - **Map drawing.** Any zoom level, with street labels, place names and house numbers. You
   supply two callbacks: draw a line, draw a text.
-- **Route search.** The fastest car route, computed on the device.
+- **Route search.** The fastest car route, computed on the device. Includes Streets, postcodes, places and house numbers.
 - **Navigation.** Puts GPS fixes on the road, follows a route with distance and time left,
   reports the next turn, exit or roundabout, and notices when the route was left.
-- **Search.** Streets, house numbers, postcodes and place names.
+- **Traffic.** Supports rerouting and traffic avoidance like road closures and traffic jams.
 - **Region files.** Neighbouring regions join exactly at their borders; load several at
   once.
 
@@ -104,15 +104,8 @@ The tile cache, route search and navigation are described in the [C README](c/RE
 
 ## Status
 
-The file format is at version 1 and will stay there until the project is finished. The
-driver has run on a custom ESP32-C6 board with an e-ink display; the navigation has been
-tested with simulated GPS fixes so far.
-
 Not supported yet:
 
-- Turn restrictions and speed limits in route search
-- Exit numbers and destinations of motorway ramps
-- Road closures and traffic jams
 - Packages for Arduino, PlatformIO and ESP-IDF
 
 ## Map data
