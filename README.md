@@ -37,7 +37,7 @@ Route search and navigation are optional modules; the driver works without them.
 | | |
 |---|---|
 | Map size | Hamburg (8,166 km of roads, 2 m accuracy): about 600 KiB. Germany: 67 MB. Both without service roads |
-| Code size | 43 KiB on Cortex-M4, 54 KiB on RISC-V; almost half of it is the optional route search and navigation |
+| Code size | 50 KiB on Cortex-M4, 63 KiB on RISC-V; a little more than half of it is the optional route search and navigation |
 | RAM | about 3.3 KiB for one open map with its labels. An optional tile cache of any size speeds up drawing and is needed for routes (200 KiB in the examples) |
 | Frame time on an ESP32-C6 (160 MHz, no FPU), 184 × 74 view | 92–176 ms without a cache, 1–30 ms with a 200 kB cache |
 | Route search | 160 km in 0.76 s on the ESP32-C6; Flensburg to Munich (925 km) works with a 200 KiB cache |
@@ -65,21 +65,12 @@ Look at it on the desktop:
 python3 minimap_view.py hamburg.mmap                 # needs tkinter
 ```
 
-Try the C driver in the emulator (needs SDL2 and SDL2_ttf):
-
-```sh
-cd tools/emulator
-mkdir build && cd build
-cmake .. && make
-./sdl_demo --route 9.935,53.55,10.03,53.585 ../../../python/hamburg.mmap
-```
-
 Use it on a device:
 
 ```c
 #include "minimap.h"
 
-mm_io io = { my_flash_read, NULL, NULL };
+mm_io io = { my_flash_read, NULL, NULL, 0 };
 static mm_map map;
 mm_open(&map, &io);
 
@@ -87,7 +78,7 @@ mm_draw draw = { my_line, my_text, NULL, 1, 6, 10 };
 mm_map *maps[] = { &map };
 mm_view view = { 9.99, 53.55, 16.0f, 320, 480, -1 };   /* lon, lat, zoom, w, h */
 static mm_render_mem mem;
-mm_render(maps, 1, &view, &draw, &mem, NULL);
+mm_render(maps, 1, &view, &draw, &mem, NULL, NULL);    /* no statistics, no tile cache */
 ```
 
 The tile cache, route search and navigation are described in the [C README](c/README.md).
@@ -99,8 +90,6 @@ The tile cache, route search and navigation are described in the [C README](c/RE
 | [`python/`](python/README.md) | encoder, reader and desktop viewer |
 | [`python/FORMAT.md`](python/FORMAT.md) | the file format, byte by byte |
 | [`c/`](c/README.md) | the C driver: integration, tile cache, route search, navigation |
-| [`tools/emulator/`](tools/emulator/README.md) | the map in a window on the PC |
-| [`tools/validation/`](tools/validation/README.md) | test programs and the checks of the driver against the Python reader |
 
 ## Status
 

@@ -52,10 +52,10 @@ as every map encoded before 2026-12-03. An application takes from it what follow
 the country, for example the language in which a speech engine reads the road names of
 that map. A driver from before reads a map with a country and does not see it.
 
-Whatever else is wrong in a file, a call ends with a result or an error code:
-[`damage_check.py`](../tools/validation) tests that with thousands of damaged copies of a
-map under the sanitizers. What it cannot promise is a right result from a damaged file:
-that is what `mm_check_crc` is for.
+Whatever else is wrong in a file, a call ends with a result or an error code: that was
+tested with thousands of damaged copies of a map, with the compiler's checks for memory
+errors and undefined behaviour switched on. What this cannot promise is a right result
+from a damaged file: that is what `mm_check_crc` is for.
 
 **2. Display port** — how the driver draws:
 
@@ -470,7 +470,7 @@ covers the city: +4.8 % with 50 and +50 % with 500.
 
 `minimap_nav.c` and `minimap_nav.h`: GPS fixes on the roads of the map, and on a route with
 the next manoeuvre (turn, fork, exit, roundabout). The module uses only the interface described here. Without it the driver and the route
-search build and work unchanged: leave the file out, or build with `-DMINIMAP_NAV=OFF`.
+search build and work unchanged: leave the file out.
 
 ```c
 #include "minimap_nav.h"
@@ -777,13 +777,10 @@ Render time for a 900 × 700 view of central Hamburg: 11–21 ms including pixel
 Panning zoomed out (zoom 9, 240 x 280 view, about 400 tiles per frame, 16 region files
 open), 100 frames, the driver alone: 96 ms without a cache, 44 ms with a 200 KiB cache.
 
-A route across Germany, Flensburg to Munich, with the 16 state maps open and a 200 KiB
-cache (the emulator's line):
-
-```
-./sdl_demo *.mmap --cache-kb 200
-route 9.32394,54.81588 -> 11.59481,48.17790: 925.7 km, 509 min, 140.4 ms, 3300 junctions (capacity 4778, 100 KiB), 2 attempt(s), 1629 points (19548 bytes kept in the cache)
-```
+A route across Germany, Flensburg to Munich (9.32394, 54.81588 to 11.59481, 48.17790), with
+the 16 state maps open and a 200 KiB cache: 925.7 km and 509 minutes of driving, found in
+140 ms. The search held 3,300 junctions in 100 KiB of work memory and needed two attempts;
+the route has 1,629 points, 19,548 bytes kept in the cache.
 
 ### Measured on a device
 
@@ -808,17 +805,14 @@ I (41562) minimap: route 9.43333,54.78330 -> 10.68474,53.86645: 160.1 km, 103 mi
 These device figures are from an earlier version of the driver: the tile cache as it is
 now and the navigation have not been timed on a device.
 
-## Build and test on the PC
+## Building
 
-The driver has no build files of its own. The test programs with the checks against the
-Python reader are in [`../tools/validation`](../tools/validation), the emulator is in
-[`../tools/emulator`](../tools/emulator); each has its own build file and README:
+The driver has no build files of its own: add the `.c` files you use to your project and
+compile them as C99. They build without warnings with `-Wall -Wextra -Wpedantic` on gcc
+and clang. On a PC, for example:
 
 ```sh
-cd ../tools/validation && mkdir build && cd build && cmake .. && make
-../build_check.sh hamburg.mmap                               # warnings, builds, code size, sanitizers
-cd ../../emulator && mkdir build && cd build && cmake .. && make      # needs SDL2 + SDL2_ttf
-./sdl_demo --route 9.935,53.55,10.03,53.585 hamburg.mmap
+cc -std=c99 -O2 -c minimap.c minimap_route.c minimap_nav.c      # link your program with -lm
 ```
 
 ## What is built, and what is not
@@ -831,8 +825,6 @@ Built:
 | Route search | fastest route at run time, kept in the tile cache, drawn over the map; can start on the road and in the direction the vehicle travels, with a cost for turning around |
 | Route search | a route carries the roads it runs on (name, class, attributes) and its junctions, with the side of a fork's other road; keeps out of roads without through traffic except at start and goal |
 | Navigation | puts each GPS fix on its road; follows a route: position on it, distance and time left, the next manoeuvre (turn, fork, motorway exit and join, roundabout with its exit number, change of name) with its distance, "left the route", arrival |
-| Tools | dumps and renders maps, runs routes and fixes from the command line; four checks against Python references; a probe for comparing the driver before and after a change |
-| Emulator | everything above on the PC, including a drive played from a file of fixes with the next manoeuvre in words and a new route when the route was left |
 
 Used in an application: an Android navigation app has been built around the driver
 (2026-11-30.14), with these six files unchanged and its map logic in C against the public
@@ -910,8 +902,7 @@ Known weak spots:
 Not verified: timing and stack on the real ESP32-C6 for anything of the navigation, and for
 the changes to rendering with several map files; recorded GPS tracks from real drives (all
 navigation tests use simulated fixes; the Android app can record real ones, none are in the
-checks yet); fix rates above 1 Hz; in the emulator the mouse, a
-real window and real-time playback (its keys were pressed without a display, with `--keys`).
+checks yet); fix rates above 1 Hz.
 The checks ran on the maps of Hamburg, Schleswig-Holstein and Bavaria; house numbers and
 rendering with all 16 state maps of Germany open. Roads without through traffic, what a
 route carries and the next manoeuvre were checked on maps with road attributes of Hamburg,
